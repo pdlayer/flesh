@@ -57,12 +57,27 @@ pub struct SimpleCommand {
     pub assignments: Vec<Assignment>,
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
+    /// `local a=(1 2)` and friends: array assignments given as arguments to
+    /// a declaration command, applied after it ran (bash).
+    pub decl_assignments: Vec<Assignment>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Assignment {
     pub name: String,
     pub value: Word,
+    /// `a[i]=v`
+    pub index: Option<Word>,
+    /// `a=(x y z)`
+    pub array: Option<Vec<Word>>,
+    /// `a+=v` / `a+=(v)`
+    pub append: bool,
+}
+
+impl Assignment {
+    pub fn scalar(name: String, value: Word) -> Self {
+        Assignment { name, value, index: None, array: None, append: false }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +103,29 @@ pub enum CompoundCommand {
         word: Word,
         arms: Vec<CaseArm>,
     },
+    /// `[[ ... ]]`
+    Cond(CondExpr),
+    /// `(( ... ))`: true when the expression is non-zero.
+    Arith(Word),
+    /// `for (( init; cond; step ))`
+    ArithFor {
+        init: Word,
+        cond: Word,
+        step: Word,
+        body: Program,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum CondExpr {
+    And(Box<CondExpr>, Box<CondExpr>),
+    Or(Box<CondExpr>, Box<CondExpr>),
+    Not(Box<CondExpr>),
+    /// A lone word: true when not empty.
+    Word(Word),
+    Unary(String, Word),
+    /// For `==`/`!=` the right side is a pattern, for `=~` a regex.
+    Binary(Word, String, Word),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +158,7 @@ pub enum RedirOp {
     DupInput,  // <&
     DupOutput, // >&
     HereDoc,   // << and <<-
+    HereString, // <<< (bash)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -138,12 +177,32 @@ pub enum WordPart {
     Param(Param),
     CommandSubst(Program),
     Arith(Word),
+    /// `<(cmd)` or `>(cmd)` (bash): expands to a /dev/fd path.
+    ProcSubst { output: bool, prog: Program },
 }
 
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
     pub op: ParamOp,
+    /// `${a[i]}`; `@` and `*` select all elements.
+    pub index: Option<Word>,
+    /// `${!name}`: the value names the variable to use.
+    pub indirect: bool,
+}
+
+impl Param {
+    pub fn plain(name: impl Into<String>) -> Self {
+        Param { name: name.into(), op: ParamOp::Plain, index: None, indirect: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceMode {
+    First,
+    All,
+    Prefix,
+    Suffix,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +216,14 @@ pub enum ParamOp {
     Alternative { null: bool, word: Word },
     TrimSuffix { longest: bool, pattern: Word },
     TrimPrefix { longest: bool, pattern: Word },
+    /// `${v:offset:length}` (bash)
+    Substring { offset: Word, length: Option<Word> },
+    /// `${v/pat/rep}` and variants (bash)
+    Replace { mode: ReplaceMode, pattern: Word, with: Word },
+    /// `${v^}` `${v^^}` `${v,}` `${v,,}` (bash)
+    Case { upper: bool, all: bool },
+    /// `${!a[@]}`: the keys of an array (bash)
+    Keys,
 }
 
 impl Word {

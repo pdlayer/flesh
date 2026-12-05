@@ -22,6 +22,7 @@ usage: flesh [options] [script [args...]]
   -aefnuvxC    the usual single-letter shell options
   -l, --login  run as a login shell (read /etc/profile and ~/.profile)
   --posix      strict POSIX mode (also when started as `sh`)
+  --bash       turn on all bash extensions (same as `set -o bash`)
   --dump-history [file]
                print the history log record by record
   --version    print the version
@@ -50,6 +51,9 @@ fn parse_args(sh: &mut Shell, argv: &[String]) -> Result<Args, String> {
             }
             "--posix" => sh.opts.posix = true,
             "--login" => a.login = true,
+            "--bash" => {
+                sh.opts.set("bash", true);
+            }
             "--dump-history" => {
                 std::process::exit(dump::dump_history(argv.get(i + 1).map(String::as_str)));
             }
@@ -179,6 +183,7 @@ fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
         buf.push_str(&line);
         let mut p = Parser::new(&buf);
         p.set_aliases(Rc::clone(&sh.aliases));
+        p.set_features(sh.opts.features());
         let mut progs = Vec::new();
         let mut incomplete = false;
         loop {
@@ -241,6 +246,7 @@ fn run_line(sh: &mut Shell, line: &str, warned: &mut bool) -> bool {
     let src = format!("{}\n", line);
     let mut p = Parser::new(&src);
     p.set_aliases(Rc::clone(&sh.aliases));
+        p.set_features(sh.opts.features());
     let mut progs = Vec::new();
     loop {
         match p.next_command() {
@@ -406,11 +412,13 @@ fn run_editor(sh: &mut Shell) {
                 cache.borrow_mut().insert(name.to_string(), k);
                 k
             };
-            let highlight = |text: &str| flesh_line::highlight(text, &known);
+            let features = shr.opts.features();
+            let highlight = |text: &str| flesh_line::highlight_with(text, &known, features);
             let complete = |text: &str| {
                 let src = format!("{}\n", text);
                 let mut p = Parser::new(&src);
                 p.set_aliases(Rc::clone(&shr.aliases));
+                p.set_features(shr.opts.features());
                 !matches!(p.parse_all(), Err(e) if e.incomplete)
             };
             let cwd = shr.get_var("PWD").unwrap_or_default();

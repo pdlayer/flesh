@@ -6,7 +6,11 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(shell: &str, script: &Path) -> (String, i32) {
-    let out = Command::new(shell).arg(script).env("LC_ALL", "C").output().expect("run shell");
+    run_with(shell, &[], script)
+}
+
+fn run_with(shell: &str, args: &[&str], script: &Path) -> (String, i32) {
+    let out = Command::new(shell).args(args).arg(script).env("LC_ALL", "C").output().expect("run shell");
     (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1))
 }
 
@@ -33,6 +37,29 @@ fn scripts_match_dash() {
                 got.1,
                 got.0
             ));
+        }
+    }
+    assert!(failures.is_empty(), "{} of {} scripts differ:\n\n{}", failures.len(), scripts.len(), failures.join("\n"));
+}
+
+/// Scripts in tests/bash use bash features: flesh runs them with --bash
+/// and must agree with bash itself.
+#[test]
+fn bash_scripts_match_bash() {
+    let Some(bash) = ["/usr/bin/bash", "/bin/bash"].into_iter().find(|p| Path::new(p).exists()) else {
+        eprintln!("bash not installed, skipping");
+        return;
+    };
+    let flesh = env!("CARGO_BIN_EXE_flesh");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bash");
+    let mut scripts: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    scripts.sort();
+    let mut failures = Vec::new();
+    for s in &scripts {
+        let expected = run(bash, s);
+        let got = run_with(flesh, &["--bash"], s);
+        if expected != got {
+            failures.push(format!("{}\n--- bash (status {})\n{}--- flesh (status {})\n{}", s.display(), expected.1, expected.0, got.1, got.0));
         }
     }
     assert!(failures.is_empty(), "{} of {} scripts differ:\n\n{}", failures.len(), scripts.len(), failures.join("\n"));

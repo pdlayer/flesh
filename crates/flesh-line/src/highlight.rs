@@ -1,4 +1,4 @@
-use flesh_syntax::{Parser, TokenKind};
+use flesh_syntax::{Features, Parser, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -23,9 +23,15 @@ pub enum Role {
 /// commands, so the colours never disagree with what will execute.
 /// `known_command` says whether a command name can be run.
 pub fn highlight(src: &str, known_command: &dyn Fn(&str) -> bool) -> Vec<Role> {
+    highlight_with(src, known_command, Features::default())
+}
+
+/// Like `highlight`, parsing with the bash syntax currently switched on.
+pub fn highlight_with(src: &str, known_command: &dyn Fn(&str) -> bool, features: Features) -> Vec<Role> {
     let chars: Vec<char> = src.chars().collect();
     let mut roles = vec![Role::Normal; chars.len()];
     let mut parser = Parser::with_tokens(src);
+    parser.set_features(features);
     let result = parser.parse_all();
     let mut tokens = parser.take_tokens();
     // Whole words first, then what is inside them (strings, variables),

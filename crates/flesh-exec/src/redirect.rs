@@ -56,12 +56,13 @@ impl Shell {
 
     fn apply_one(&mut self, r: &Redirect, saved: &mut SavedFds) -> Result<(), String> {
         let fd = r.fd.unwrap_or(match r.op {
-            RedirOp::Input | RedirOp::ReadWrite | RedirOp::DupInput | RedirOp::HereDoc => 0,
+            RedirOp::Input | RedirOp::ReadWrite | RedirOp::DupInput | RedirOp::HereDoc | RedirOp::HereString => 0,
             _ => 1,
         });
         let text = self.expand_string(&r.target).map_err(|e| e.0)?;
         let src = match r.op {
             RedirOp::HereDoc => heredoc_fd(&text)?,
+            RedirOp::HereString => heredoc_fd(&format!("{}\n", text))?,
             RedirOp::DupInput | RedirOp::DupOutput => {
                 if text == "-" {
                     Self::save(saved, fd);

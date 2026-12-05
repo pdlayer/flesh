@@ -1,4 +1,6 @@
-//! Arithmetic expansion: `$(( ... ))`, C-like integer expressions.
+//! Arithmetic expansion: `$(( ... ))`, C-like integer expressions; with
+//! bash's additions (`++`, `--`, `**`, `,`, array elements) available to
+//! everyone, as they cannot change the meaning of a valid POSIX expression.
 
 use crate::Shell;
 
@@ -11,8 +13,9 @@ enum Tok {
 
 // Longest operators first so that `<<=` is not read as `<` `<=`.
 const OPS: &[&str] = &[
-    "<<=", ">>=", "**", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=",
-    "^=", "|=", "+", "-", "*", "/", "%", "<", ">", "&", "^", "|", "!", "~", "?", ":", "=", "(", ")",
+    "<<=", ">>=", "**", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=",
+    "&=", "^=", "|=", "+", "-", "*", "/", "%", "<", ">", "&", "^", "|", "!", "~", "?", ":", "=", "(", ")", "[", "]",
+    ",",
 ];
 
 fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
@@ -25,7 +28,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
             i += 1;
         } else if ch.is_ascii_digit() {
             let start = i;
-            while i < c.len() && c[i].is_ascii_alphanumeric() {
+            while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '#') {
                 i += 1;
             }
             let text: String = c[start..i].iter().collect();
@@ -54,12 +57,21 @@ pub fn parse_number(t: &str) -> Option<i64> {
     };
     let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         i64::from_str_radix(h, 16).ok()?
+    } else if let Some((base, digits)) = t.split_once('#') {
+        // bash's base#number, e.g. 2#1010
+        i64::from_str_radix(digits, base.parse().ok().filter(|b| (2..=36).contains(b))?).ok()?
     } else if t.len() > 1 && t.starts_with('0') {
         i64::from_str_radix(&t[1..], 8).ok()?
     } else {
         t.parse::<i64>().ok()?
     };
     Some(if neg { v.wrapping_neg() } else { v })
+}
+
+/// Something that can be assigned to.
+enum Place {
+    Var(String),
+    Elem(String, String),
 }
 
 struct Eval<'a> {
@@ -74,7 +86,7 @@ pub fn eval(sh: &mut Shell, expr: &str) -> Result<i64, String> {
         return Ok(0);
     }
     let mut e = Eval { sh, toks, pos: 0 };
-    let v = e.assign(true)?;
+    let v = e.comma(true)?;
     if e.pos != e.toks.len() {
         return Err("arithmetic syntax error".into());
     }
@@ -93,29 +105,94 @@ impl Eval<'_> {
         }
     }
 
-    fn var(&mut self, name: &str) -> Result<i64, String> {
-        let v = self.sh.get_var(name).unwrap_or_default();
+    fn read(&mut self, p: &Place) -> Result<i64, String> {
+        let v = match p {
+            Place::Var(n) => self.sh.get_var(n).unwrap_or_default(),
+            Place::Elem(n, k) => self.sh.array_get(n, k).unwrap_or_default(),
+        };
         if v.trim().is_empty() {
             return Ok(0);
         }
-        parse_number(&v).ok_or_else(|| format!("{}: bad number '{}'", name, v))
+        match parse_number(&v) {
+            Some(n) => Ok(n),
+            // bash evaluates a variable holding an expression; one level is
+            // enough for real scripts and cannot loop forever.
+            None => match tokenize(&v) {
+                Ok(t) if !t.is_empty() => {
+                    let mut sub = Eval { sh: self.sh, toks: t, pos: 0 };
+                    sub.comma(true)
+                }
+                _ => Err(format!("{}: bad number", v)),
+            },
+        }
+    }
+
+    fn write(&mut self, p: &Place, v: i64) -> Result<(), String> {
+        match p {
+            Place::Var(n) => self.sh.set_var(n, &v.to_string()).map_err(|e| e.0),
+            Place::Elem(n, k) => self.sh.set_element(n, k, &v.to_string(), false).map_err(|e| e.0),
+        }
+    }
+
+    /// A name, possibly with `[subscript]`, at the cursor.
+    fn place(&mut self, live: bool) -> Result<Option<Place>, String> {
+        let Some(Tok::Name(n)) = self.peek().cloned() else { return Ok(None) };
+        if self.toks.get(self.pos + 1) == Some(&Tok::Op("[")) {
+            self.pos += 2;
+            let key = if self.sh.is_assoc(&n) {
+                // Associative keys are text; take the raw token text.
+                let mut k = String::new();
+                while let Some(t) = self.peek().cloned() {
+                    if t == Tok::Op("]") {
+                        break;
+                    }
+                    k.push_str(&match t {
+                        Tok::Num(x) => x.to_string(),
+                        Tok::Name(s) => s,
+                        Tok::Op(o) => o.to_string(),
+                    });
+                    self.pos += 1;
+                }
+                k
+            } else {
+                self.comma(live)?.to_string()
+            };
+            if self.peek_op() != Some("]") {
+                return Err("expected ']'".into());
+            }
+            self.pos += 1;
+            return Ok(Some(Place::Elem(n, key)));
+        }
+        self.pos += 1;
+        Ok(Some(Place::Var(n)))
+    }
+
+    fn comma(&mut self, live: bool) -> Result<i64, String> {
+        let mut v = self.assign(live)?;
+        while self.peek_op() == Some(",") {
+            self.pos += 1;
+            v = self.assign(live)?;
+        }
+        Ok(v)
     }
 
     // `live` is false in the branch that short-circuiting skips: it is
     // still parsed, but must neither assign nor fail on division by zero.
     fn assign(&mut self, live: bool) -> Result<i64, String> {
-        if let (Some(Tok::Name(n)), Some(Tok::Op(op))) = (self.toks.get(self.pos).cloned(), self.toks.get(self.pos + 1).cloned()) {
-            if op.ends_with('=') && !matches!(op, "==" | "!=" | "<=" | ">=") {
-                self.pos += 2;
+        let save = self.pos;
+        if let Some(place) = self.place(live)? {
+            if let Some(op) = self.peek_op().filter(|o| o.ends_with('=') && !matches!(*o, "==" | "!=" | "<=" | ">=")) {
+                self.pos += 1;
                 let rhs = self.assign(live)?;
                 if !live {
                     return Ok(0);
                 }
-                let v = if op == "=" { rhs } else { binop(&op[..op.len() - 1], self.var(&n)?, rhs)? };
-                self.sh.set_var(&n, &v.to_string()).map_err(|e| e.to_string())?;
+                let v = if op == "=" { rhs } else { binop(&op[..op.len() - 1], self.read(&place)?, rhs)? };
+                self.write(&place, v)?;
                 return Ok(v);
             }
         }
+        self.pos = save;
         self.ternary(live)
     }
 
@@ -148,7 +225,7 @@ impl Eval<'_> {
             &["*", "/", "%"],
         ];
         if level == LEVELS.len() {
-            return self.unary(live);
+            return self.power(live);
         }
         let mut lhs = self.binary(level + 1, live)?;
         while let Some(op) = self.peek_op().filter(|o| LEVELS[level].contains(o)) {
@@ -169,8 +246,30 @@ impl Eval<'_> {
         Ok(lhs)
     }
 
+    fn power(&mut self, live: bool) -> Result<i64, String> {
+        let base = self.unary(live)?;
+        if self.peek_op() == Some("**") {
+            self.pos += 1;
+            let exp = self.power(live)?;
+            if exp < 0 {
+                return Err("exponent less than 0".into());
+            }
+            return Ok(base.wrapping_pow(exp as u32));
+        }
+        Ok(base)
+    }
+
     fn unary(&mut self, live: bool) -> Result<i64, String> {
         match self.peek_op() {
+            Some(op @ ("++" | "--")) => {
+                self.pos += 1;
+                let place = self.place(live)?.ok_or("++/-- needs a variable")?;
+                let v = self.read(&place)? + if op == "++" { 1 } else { -1 };
+                if live {
+                    self.write(&place, v)?;
+                }
+                Ok(v)
+            }
             Some(op @ ("-" | "+" | "!" | "~")) => {
                 self.pos += 1;
                 let v = self.unary(live)?;
@@ -181,8 +280,24 @@ impl Eval<'_> {
                     _ => !v,
                 })
             }
-            _ => self.primary(live),
+            _ => self.postfix(live),
         }
+    }
+
+    fn postfix(&mut self, live: bool) -> Result<i64, String> {
+        let save = self.pos;
+        if let Some(place) = self.place(live)? {
+            let v = self.read(&place)?;
+            if let Some(op @ ("++" | "--")) = self.peek_op() {
+                self.pos += 1;
+                if live {
+                    self.write(&place, v + if op == "++" { 1 } else { -1 })?;
+                }
+            }
+            return Ok(v);
+        }
+        self.pos = save;
+        self.primary(live)
     }
 
     fn primary(&mut self, live: bool) -> Result<i64, String> {
@@ -191,13 +306,9 @@ impl Eval<'_> {
                 self.pos += 1;
                 Ok(n)
             }
-            Some(Tok::Name(n)) => {
-                self.pos += 1;
-                self.var(&n)
-            }
             Some(Tok::Op("(")) => {
                 self.pos += 1;
-                let v = self.assign(live)?;
+                let v = self.comma(live)?;
                 if self.peek_op() != Some(")") {
                     return Err("expected ')'".into());
                 }
@@ -228,6 +339,7 @@ fn binop(op: &str, a: i64, b: i64) -> Result<i64, String> {
         "&" => a & b,
         "^" => a ^ b,
         "|" => a | b,
+        "**" => a.wrapping_pow(b.max(0) as u32),
         _ => return Err(format!("unknown operator '{}'", op)),
     })
 }

@@ -6,5 +6,5 @@ mod highlight;
 mod style;
 
 pub use editor::{Candidate, Completion, Editor, ReadResult, Request};
-pub use highlight::{highlight, Role};
+pub use highlight::{highlight, highlight_with, Role};
 pub use style::{parse_style, Theme, ROLE_NAMES};

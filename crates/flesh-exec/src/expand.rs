@@ -47,7 +47,13 @@ impl Shell {
     pub(crate) fn expand_words(&mut self, words: &[Word]) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for w in words {
-            out.extend(self.expand_fields(w)?);
+            if self.opts.brace {
+                for bw in self.brace_expand(w) {
+                    out.extend(self.expand_fields(&bw)?);
+                }
+            } else {
+                out.extend(self.expand_fields(w)?);
+            }
         }
         Ok(out)
     }
@@ -127,7 +133,7 @@ impl Shell {
                 }
                 WordPart::DoubleQuoted(inner) => {
                     // "$@" with no parameters produces no field at all.
-                    let lone_at = matches!(inner.as_slice(), [WordPart::Param(Param { name, op: ParamOp::Plain })] if name == "@");
+                    let lone_at = matches!(inner.as_slice(), [WordPart::Param(Param { name, op: ParamOp::Plain, index: None, indirect: false })] if name == "@");
                     if !(lone_at && self.positional.is_empty()) {
                         buf.pieces.push(Piece::Live);
                     }
@@ -137,6 +143,10 @@ impl Shell {
                 WordPart::CommandSubst(prog) => {
                     let out = self.command_subst(prog);
                     buf.push_str(&out, quoted, !quoted);
+                }
+                WordPart::ProcSubst { output, prog } => {
+                    let path = self.proc_subst(*output, prog);
+                    buf.push_str(&path, true, false);
                 }
                 WordPart::Arith(w) => {
                     let text = self.expand_string(w)?;
@@ -171,26 +181,121 @@ impl Shell {
         }
     }
 
+    /// The evaluated subscript: text for associative arrays, a number for
+    /// indexed ones.
+    fn subscript_key(&mut self, name: &str, idx: &Word) -> Result<String> {
+        let text = self.expand_string(idx)?;
+        if self.is_assoc(name) {
+            Ok(text)
+        } else {
+            arith::eval(self, &text).map(|v| v.to_string()).map_err(|e| ExpandError(format!("{}: {}", name, e)))
+        }
+    }
+
+    /// Pushes a list of values the way `$@`/`$*` expand.
+    fn push_list(&mut self, items: &[String], star: bool, quoted: bool, buf: &mut Buf) {
+        if quoted && star {
+            let sep = self.ifs().chars().next().map(String::from).unwrap_or_default();
+            buf.push_str(&items.join(&sep), true, false);
+            return;
+        }
+        for (i, a) in items.iter().enumerate() {
+            if i > 0 {
+                buf.pieces.push(Piece::Break);
+            }
+            if quoted {
+                buf.pieces.push(Piece::Live);
+            }
+            buf.push_str(a, quoted, !quoted);
+        }
+    }
+
     fn expand_param(&mut self, p: &Param, quoted: bool, buf: &mut Buf) -> Result<()> {
-        if matches!(p.op, ParamOp::Plain) && (p.name == "@" || p.name == "*") {
-            let params = self.positional.clone();
-            if quoted && p.name == "*" {
-                let sep = self.ifs().chars().next().map(String::from).unwrap_or_default();
-                buf.push_str(&params.join(&sep), true, false);
-                return Ok(());
-            }
-            for (i, a) in params.iter().enumerate() {
-                if i > 0 {
-                    buf.pieces.push(Piece::Break);
+        // ${!ref}: the value of ref names the parameter, possibly `a[1]`.
+        if p.indirect {
+            let target = self.param_value(&p.name).unwrap_or_default();
+            let (name, index) = match target.split_once('[') {
+                Some((n, rest)) if rest.ends_with(']') => {
+                    let k = rest[..rest.len() - 1].to_string();
+                    (n.to_string(), Some(Word { parts: vec![WordPart::Literal(k)], span: Default::default() }))
                 }
-                if quoted {
-                    buf.pieces.push(Piece::Live);
-                }
-                buf.push_str(a, quoted, !quoted);
+                _ => (target, None),
+            };
+            if name.is_empty() {
+                return Err(ExpandError(format!("{}: invalid indirect expansion", p.name)));
             }
+            let np = Param { name, op: p.op.clone(), index: index.or_else(|| p.index.clone()), indirect: false };
+            return self.expand_param(&np, quoted, buf);
+        }
+        let all = p.index.as_ref().and_then(|w| w.as_literal()).filter(|t| *t == "@" || *t == "*").map(|t| t == "*");
+        if let ParamOp::Keys = p.op {
+            let keys = self.array_keys(&p.name);
+            self.push_list(&keys, all == Some(true), quoted, buf);
             return Ok(());
         }
-        let val = self.param_value(&p.name);
+        // Whole lists: "$@", "${a[@]}" and friends.
+        let list = match all {
+            Some(star) => Some((self.array_values(&p.name), star, false)),
+            None if p.name == "@" || p.name == "*" => Some((self.positional.clone(), p.name == "*", true)),
+            None => None,
+        };
+        if let Some((items, star, positional)) = list {
+            let items: Vec<String> = match &p.op {
+                ParamOp::Plain => items,
+                ParamOp::Length => {
+                    buf.push_str(&items.len().to_string(), quoted, !quoted);
+                    return Ok(());
+                }
+                ParamOp::Substring { offset, length } => {
+                    let off = self.arith_word(offset)?;
+                    let len = match length {
+                        Some(l) => Some(self.arith_word(l)?),
+                        None => None,
+                    };
+                    // ${@:0} includes $0, as in bash.
+                    let all: Vec<String> = if positional { std::iter::once(self.arg0.clone()).chain(items).collect() } else { items };
+                    let off = if positional && off < 0 { off } else { off };
+                    crate::bash::substring(&all, off, len)
+                }
+                ParamOp::TrimPrefix { longest, pattern } => {
+                    let pat = self.expand_pattern(pattern)?;
+                    items.iter().map(|v| trim_prefix(v, &pat, *longest)).collect()
+                }
+                ParamOp::TrimSuffix { longest, pattern } => {
+                    let pat = self.expand_pattern(pattern)?;
+                    items.iter().map(|v| trim_suffix(v, &pat, *longest)).collect()
+                }
+                ParamOp::Replace { mode, pattern, with } => {
+                    let pat = self.expand_pattern(pattern)?;
+                    let w = self.expand_string(with)?;
+                    items.iter().map(|v| crate::bash::replace(v, &pat, &w, *mode)).collect()
+                }
+                ParamOp::Case { upper, all } => items.iter().map(|v| crate::bash::change_case(v, *upper, *all)).collect(),
+                // Default and friends treat the list as one string.
+                _ => {
+                    let joined = if items.is_empty() { None } else { Some(items.join(" ")) };
+                    return self.expand_scalar(p, joined, quoted, buf);
+                }
+            };
+            self.push_list(&items, star, quoted, buf);
+            return Ok(());
+        }
+        let val = match &p.index {
+            Some(idx) => {
+                let key = self.subscript_key(&p.name, idx)?;
+                self.array_get(&p.name, &key)
+            }
+            None => self.param_value(&p.name),
+        };
+        self.expand_scalar(p, val, quoted, buf)
+    }
+
+    fn arith_word(&mut self, w: &Word) -> Result<i64> {
+        let t = self.expand_string(w)?;
+        arith::eval(self, &t).map_err(|e| ExpandError(format!("arithmetic: {}", e)))
+    }
+
+    fn expand_scalar(&mut self, p: &Param, val: Option<String>, quoted: bool, buf: &mut Buf) -> Result<()> {
         let set = |null: bool| match &val {
             None => false,
             Some(v) => !(null && v.is_empty()),
@@ -222,7 +327,13 @@ impl Shell {
                         return Err(ExpandError(format!("{}: cannot assign in this way", p.name)));
                     }
                     let v = self.expand_string(word)?;
-                    self.set_var(&p.name, &v).map_err(|e| ExpandError(e.0))?;
+                    match &p.index {
+                        Some(idx) => {
+                            let key = self.subscript_key(&p.name, idx)?;
+                            self.set_element(&p.name, &key, &v, false).map_err(|e| ExpandError(e.0))?;
+                        }
+                        None => self.set_var(&p.name, &v).map_err(|e| ExpandError(e.0))?,
+                    }
                     v
                 }
             }
@@ -245,9 +356,47 @@ impl Shell {
                 let pat = self.expand_pattern(pattern)?;
                 trim_suffix(&v, &pat, *longest)
             }
+            ParamOp::Substring { offset, length } => {
+                let v = self.require(&p.name, val.clone())?;
+                let off = self.arith_word(offset)?;
+                let len = match length {
+                    Some(l) => Some(self.arith_word(l)?),
+                    None => None,
+                };
+                let chars: Vec<char> = v.chars().collect();
+                crate::bash::substring(&chars, off, len).into_iter().collect()
+            }
+            ParamOp::Replace { mode, pattern, with } => {
+                let v = self.require(&p.name, val.clone())?;
+                let pat = self.expand_pattern(pattern)?;
+                let w = self.expand_string(with)?;
+                crate::bash::replace(&v, &pat, &w, *mode)
+            }
+            ParamOp::Case { upper, all } => {
+                let v = self.require(&p.name, val.clone())?;
+                crate::bash::change_case(&v, *upper, *all)
+            }
+            ParamOp::Keys => String::new(),
         };
         buf.push_str(&value, quoted, !quoted);
         Ok(())
+    }
+
+    /// Expansion into an extended regex for `=~`: quoted text matches
+    /// literally, as bash documents.
+    pub(crate) fn expand_regex(&mut self, w: &Word) -> Result<String> {
+        let mut buf = Buf::default();
+        self.expand_parts(&w.parts, false, false, false, &mut buf)?;
+        let mut out = String::new();
+        for p in &buf.pieces {
+            if let Piece::Ch(ch) = p {
+                if ch.quoted && ".[]()*+?{}|^$\\".contains(ch.c) {
+                    out.push('\\');
+                }
+                out.push(ch.c);
+            }
+        }
+        Ok(out)
     }
 
     fn require(&self, name: &str, v: Option<String>) -> Result<String> {
@@ -260,7 +409,9 @@ impl Shell {
 
     /// Runs source text in a subshell and returns its output, like `$(...)`.
     pub fn capture(&mut self, src: &str) -> String {
-        match flesh_syntax::Parser::new(src).parse_all() {
+        let mut parser = flesh_syntax::Parser::new(src);
+        parser.set_features(self.opts.features());
+        match parser.parse_all() {
             Ok(prog) => {
                 let status = self.status;
                 let out = self.command_subst(&prog);

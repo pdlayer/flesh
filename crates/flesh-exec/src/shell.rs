@@ -21,6 +21,14 @@ pub struct Var {
     pub value: String,
     pub exported: bool,
     pub readonly: bool,
+    /// bash arrays; `value` is unused while this is set.
+    pub array: Option<Array>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Array {
+    Indexed(std::collections::BTreeMap<i64, String>),
+    Assoc(std::collections::BTreeMap<String, String>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -39,6 +47,17 @@ pub struct Options {
     pub highlight: bool,
     /// Offer completions from history in grey while typing.
     pub suggest: bool,
+    // bash extensions, each switched on by its own option or all by `bash`.
+    pub dbracket: bool,
+    pub arrays: bool,
+    pub assoc: bool,
+    pub local: bool,
+    pub source: bool,
+    pub brace: bool,
+    pub herestring: bool,
+    pub subst: bool,
+    pub procsubst: bool,
+    pub arithfor: bool,
     pub interactive: bool,
     /// Started as `sh` or with `--posix`: no flesh extensions.
     pub posix: bool,
@@ -57,7 +76,22 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("monitor", Some('m')),
     ("highlight", None),
     ("suggest", None),
+    ("bash", None),
+    ("dbracket", None),
+    ("arrays", None),
+    ("assoc", None),
+    ("local", None),
+    ("source", None),
+    ("brace", None),
+    ("herestring", None),
+    ("subst", None),
+    ("procsubst", None),
+    ("arithfor", None),
 ];
+
+/// The options `set -o bash` switches together.
+pub const BASH_FEATURES: &[&str] =
+    &["dbracket", "arrays", "assoc", "local", "source", "brace", "herestring", "subst", "procsubst", "arithfor"];
 
 impl Options {
     pub fn get(&self, name: &str) -> Option<bool> {
@@ -73,12 +107,39 @@ impl Options {
             "monitor" => self.monitor,
             "highlight" => self.highlight,
             "suggest" => self.suggest,
+            "bash" => BASH_FEATURES.iter().all(|f| self.get(f) == Some(true)),
+            "dbracket" => self.dbracket,
+            "arrays" => self.arrays,
+            "assoc" => self.assoc,
+            "local" => self.local,
+            "source" => self.source,
+            "brace" => self.brace,
+            "herestring" => self.herestring,
+            "subst" => self.subst,
+            "procsubst" => self.procsubst,
+            "arithfor" => self.arithfor,
             _ => return None,
         })
     }
 
     pub fn set(&mut self, name: &str, on: bool) -> bool {
+        if name == "bash" {
+            for f in BASH_FEATURES {
+                self.set(f, on);
+            }
+            return true;
+        }
         let slot = match name {
+            "dbracket" => &mut self.dbracket,
+            "arrays" => &mut self.arrays,
+            "assoc" => &mut self.assoc,
+            "local" => &mut self.local,
+            "source" => &mut self.source,
+            "brace" => &mut self.brace,
+            "herestring" => &mut self.herestring,
+            "subst" => &mut self.subst,
+            "procsubst" => &mut self.procsubst,
+            "arithfor" => &mut self.arithfor,
             "allexport" => &mut self.allexport,
             "errexit" => &mut self.errexit,
             "noglob" => &mut self.noglob,
@@ -94,6 +155,18 @@ impl Options {
         };
         *slot = on;
         true
+    }
+
+    /// What the parser should accept under the current options.
+    pub fn features(&self) -> flesh_syntax::Features {
+        flesh_syntax::Features {
+            dbracket: self.dbracket,
+            arrays: self.arrays || self.assoc,
+            herestring: self.herestring,
+            subst: self.subst,
+            procsubst: self.procsubst,
+            arithfor: self.arithfor,
+        }
     }
 
     pub fn name_of_flag(c: char) -> Option<&'static str> {
@@ -220,6 +293,11 @@ pub struct Shell {
     pub(crate) errexit_off: u32,
     pub(crate) cmdsub_status: Option<i32>,
     pub(crate) in_subshell: bool,
+    /// Variables shadowed by `local`, per function call, to restore on return.
+    pub(crate) local_frames: Vec<Vec<(String, Option<Var>)>>,
+    /// Read/write ends kept open for `<( )` and `>( )` until the command
+    /// using them is done.
+    pub(crate) procsubst_fds: Vec<i32>,
     pub shell_pid: i32,
 }
 
@@ -262,6 +340,8 @@ impl Shell {
             errexit_off: 0,
             cmdsub_status: None,
             in_subshell: false,
+            local_frames: Vec::new(),
+            procsubst_fds: Vec::new(),
             shell_pid: sys::getpid(),
         }
     }
@@ -272,7 +352,7 @@ impl Shell {
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().into_owned();
             if flesh_syntax::is_name(&k) {
-                self.vars.insert(k, Var { value: v.to_string_lossy().into_owned(), exported: true, readonly: false });
+                self.vars.insert(k, Var { value: v.to_string_lossy().into_owned(), exported: true, ..Default::default() });
             }
         }
         // IFS is never inherited: a hostile environment could otherwise
@@ -296,13 +376,19 @@ impl Shell {
         let inherited = self.get_var("PWD").filter(|p| p.starts_with('/') && same_file(p, "."));
         let pwd = inherited.or(cwd).unwrap_or_default();
         let exported = self.vars.get("PWD").map(|v| v.exported).unwrap_or(false);
-        self.vars.insert("PWD".into(), Var { value: pwd, exported, readonly: false });
+        self.vars.insert("PWD".into(), Var { value: pwd, exported, ..Default::default() });
     }
 
     // ---- variables ----
 
     pub fn get_var(&self, name: &str) -> Option<String> {
-        self.vars.get(name).map(|v| v.value.clone())
+        let v = self.vars.get(name)?;
+        match &v.array {
+            // `$a` on an array means element 0, as in bash.
+            Some(Array::Indexed(m)) => m.get(&0).cloned(),
+            Some(Array::Assoc(m)) => m.get("0").cloned(),
+            None => Some(v.value.clone()),
+        }
     }
 
     pub fn var(&self, name: &str) -> Option<&Var> {
@@ -315,11 +401,204 @@ impl Shell {
         if v.readonly {
             return Err(VarError(format!("{}: is read only", name)));
         }
-        v.value = value.to_string();
+        match &mut v.array {
+            Some(Array::Indexed(m)) => {
+                m.insert(0, value.to_string());
+            }
+            Some(Array::Assoc(m)) => {
+                m.insert("0".into(), value.to_string());
+            }
+            None => v.value = value.to_string(),
+        }
         if allexport {
             v.exported = true;
         }
         Ok(())
+    }
+
+    // ---- arrays (bash) ----
+
+    pub fn is_assoc(&self, name: &str) -> bool {
+        matches!(self.vars.get(name).and_then(|v| v.array.as_ref()), Some(Array::Assoc(_)))
+    }
+
+    pub fn is_array(&self, name: &str) -> bool {
+        self.vars.get(name).is_some_and(|v| v.array.is_some())
+    }
+
+    /// Creates an empty array, or converts a scalar into element 0.
+    pub fn declare_array(&mut self, name: &str, assoc: bool) -> Result<(), VarError> {
+        let v = self.vars.entry(name.to_string()).or_default();
+        if v.readonly {
+            return Err(VarError(format!("{}: is read only", name)));
+        }
+        match (&v.array, assoc) {
+            (Some(Array::Assoc(_)), true) | (Some(Array::Indexed(_)), false) => {}
+            (Some(_), _) => return Err(VarError(format!("{}: cannot convert array type", name))),
+            (None, true) => v.array = Some(Array::Assoc(Default::default())),
+            (None, false) => {
+                let mut m = std::collections::BTreeMap::new();
+                if !v.value.is_empty() {
+                    m.insert(0, std::mem::take(&mut v.value));
+                }
+                v.array = Some(Array::Indexed(m));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves an index for an indexed array; negative counts from the end.
+    fn resolve_index(m: &std::collections::BTreeMap<i64, String>, i: i64) -> i64 {
+        if i < 0 {
+            m.keys().next_back().map_or(i, |last| last + 1 + i)
+        } else {
+            i
+        }
+    }
+
+    /// One element. `key` is the evaluated subscript: text for associative
+    /// arrays, a number for indexed ones.
+    pub fn array_get(&self, name: &str, key: &str) -> Option<String> {
+        let v = self.vars.get(name)?;
+        match &v.array {
+            Some(Array::Assoc(m)) => m.get(key).cloned(),
+            Some(Array::Indexed(m)) => {
+                let i = Self::resolve_index(m, key.parse().ok()?);
+                m.get(&i).cloned()
+            }
+            None if key == "0" => Some(v.value.clone()),
+            None => None,
+        }
+    }
+
+    pub fn array_values(&self, name: &str) -> Vec<String> {
+        match self.vars.get(name) {
+            None => Vec::new(),
+            Some(v) => match &v.array {
+                Some(Array::Indexed(m)) => m.values().cloned().collect(),
+                Some(Array::Assoc(m)) => m.values().cloned().collect(),
+                None => vec![v.value.clone()],
+            },
+        }
+    }
+
+    pub fn array_keys(&self, name: &str) -> Vec<String> {
+        match self.vars.get(name) {
+            None => Vec::new(),
+            Some(v) => match &v.array {
+                Some(Array::Indexed(m)) => m.keys().map(|k| k.to_string()).collect(),
+                Some(Array::Assoc(m)) => m.keys().cloned().collect(),
+                None => vec!["0".into()],
+            },
+        }
+    }
+
+    pub fn set_element(&mut self, name: &str, key: &str, value: &str, append: bool) -> Result<(), VarError> {
+        let assoc = self.is_assoc(name);
+        self.declare_array(name, assoc)?;
+        let v = self.vars.get_mut(name).unwrap();
+        match v.array.as_mut().unwrap() {
+            Array::Assoc(m) => {
+                let e = m.entry(key.to_string()).or_default();
+                if !append {
+                    e.clear();
+                }
+                e.push_str(value);
+            }
+            Array::Indexed(m) => {
+                let i: i64 = key.parse().map_err(|_| VarError(format!("{}: bad array subscript", key)))?;
+                let i = Self::resolve_index(m, i);
+                if i < 0 {
+                    return Err(VarError(format!("{}[{}]: bad array subscript", name, key)));
+                }
+                let e = m.entry(i).or_default();
+                if !append {
+                    e.clear();
+                }
+                e.push_str(value);
+            }
+        }
+        Ok(())
+    }
+
+    /// `a=(...)` / `a+=(...)`. Items with a key come from `[k]=v`.
+    pub fn set_array(&mut self, name: &str, items: Vec<(Option<String>, String)>, append: bool) -> Result<(), VarError> {
+        let assoc = self.is_assoc(name);
+        if !append {
+            if self.vars.get(name).is_some_and(|v| v.readonly) {
+                return Err(VarError(format!("{}: is read only", name)));
+            }
+            let fresh = if assoc { Array::Assoc(Default::default()) } else { Array::Indexed(Default::default()) };
+            let v = self.vars.entry(name.to_string()).or_default();
+            v.value.clear();
+            v.array = Some(fresh);
+        } else {
+            self.declare_array(name, assoc)?;
+        }
+        let mut next: i64 = match self.vars.get(name).and_then(|v| v.array.as_ref()) {
+            Some(Array::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+            _ => 0,
+        };
+        for (key, value) in items {
+            let key = match key {
+                Some(k) => {
+                    if let Ok(i) = k.parse::<i64>() {
+                        next = i + 1;
+                    }
+                    k
+                }
+                None => {
+                    let k = next.to_string();
+                    next += 1;
+                    k
+                }
+            };
+            self.set_element(name, &key, &value, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn unset_element(&mut self, name: &str, key: &str) {
+        if let Some(v) = self.vars.get_mut(name) {
+            match &mut v.array {
+                Some(Array::Assoc(m)) => {
+                    m.remove(key);
+                }
+                Some(Array::Indexed(m)) => {
+                    if let Ok(i) = key.parse::<i64>() {
+                        let i = Self::resolve_index(m, i);
+                        m.remove(&i);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    // ---- local variables (bash) ----
+
+    /// Makes `name` local to the running function; its previous value
+    /// comes back when the function returns.
+    pub fn make_local(&mut self, name: &str) -> Result<(), VarError> {
+        let saved = self.vars.get(name).cloned();
+        let Some(frame) = self.local_frames.last_mut() else {
+            return Err(VarError("local: can only be used in a function".into()));
+        };
+        if frame.iter().any(|(n, _)| n == name) {
+            return Ok(());
+        }
+        frame.push((name.to_string(), saved));
+        // A new local starts unset but keeps being exported if it was.
+        let exported = self.vars.get(name).is_some_and(|v| v.exported);
+        self.vars.remove(name);
+        if exported {
+            self.export_var(name);
+        }
+        Ok(())
+    }
+
+    pub fn in_function(&self) -> bool {
+        !self.local_frames.is_empty()
     }
 
     pub fn unset_var(&mut self, name: &str) -> Result<(), VarError> {
@@ -365,7 +644,7 @@ impl Shell {
         let mut env: HashMap<&str, &str> = self
             .vars
             .iter()
-            .filter(|(_, v)| v.exported)
+            .filter(|(_, v)| v.exported && v.array.is_none())
             .map(|(k, v)| (k.as_str(), v.value.as_str()))
             .collect();
         for (k, v) in extra {
@@ -385,6 +664,17 @@ impl Shell {
     }
 
     pub fn builtin(&self, name: &str) -> Option<Builtin> {
+        // bash-only builtins do not exist until their option is on, so a
+        // POSIX script calling a function or program named `local` still works.
+        let enabled = match name {
+            "local" => self.opts.local,
+            "source" => self.opts.source,
+            "declare" | "typeset" => self.opts.arrays || self.opts.assoc || self.opts.local,
+            _ => true,
+        };
+        if !enabled {
+            return None;
+        }
         self.builtins.get(name).copied()
     }
 
@@ -424,8 +714,10 @@ impl Shell {
     pub fn run_source(&mut self, src: &str) -> i32 {
         let mut p = Parser::new(src);
         loop {
-            // Aliases defined by one command apply from the next one on.
+            // Aliases and bash options changed by one command apply from
+            // the next one on.
             p.set_aliases(Rc::clone(&self.aliases));
+            p.set_features(self.opts.features());
             match p.next_command() {
                 Ok(Some(prog)) => {
                     if self.opts.noexec && !self.opts.interactive {

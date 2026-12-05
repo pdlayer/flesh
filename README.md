@@ -52,6 +52,7 @@ flesh -c 'echo hello'         # run a command string
 some-command | flesh -s       # read commands from standard input
 flesh -e -x script.sh         # with the usual options (exit on error, trace)
 flesh --posix                 # strict POSIX mode
+flesh --bash script.sh        # run a script that uses bash features
 flesh -l                      # login shell (also when started as "-flesh")
 flesh --dump-history          # show what the history file contains
 flesh --help
@@ -77,7 +78,8 @@ The POSIX shell language:
 
 Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
 `color` `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts`
-`history` `jobs` `kill` `prompt` `complete` `compgen`
+`history` `jobs` `kill` `prompt` `complete` `compgen`, and with bash
+features on `local` `declare` `typeset` `source`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
 
@@ -175,11 +177,9 @@ options: `-W`, `-A action`, `-a -b -c -d -e -f -g -j -k -u -v`, `-X`,
 `-P`, `-S`, `-o nospace|filenames|default|dirnames|plusdirs|nosort`.
 `complete -p` lists the specifications, `complete -r name` removes one.
 
-One difference for now: bash completion functions put their answers in
-the `COMPREPLY` array, and flesh does not have arrays yet, so a `-F`
-function prints its candidates instead, one per line. This also means the
-big bash-completion collection does not work in flesh yet; it will once
-bash features (arrays, `[[ ]]`, `local`) arrive.
+A `-F` function can answer two ways: print its candidates one per line
+(works in every mode), or, with `set -o arrays` (or `bash`), fill the
+`COMPREPLY` array exactly as bash completion functions do.
 
 ### Suggestions
 
@@ -299,17 +299,56 @@ In an interactive shell:
 interpreted and only `-n` is an option. Use `printf` when you need exact
 output.
 
+## bash features
+
+flesh speaks POSIX by default, so `/bin/sh` scripts behave exactly as with
+dash. The bash features people use every day are there too, but you turn
+them on, each with its own option or all at once:
+
+```sh
+set -o bash          # everything below
+set -o arrays        # just one of them
+```
+
+In a script, start it with `#!/usr/bin/flesh --bash`, or put `set -o bash`
+on its first line. In `~/.fleshrc`, `set -o bash` makes them available in
+your interactive shell.
+
+| Option | Gives you |
+|---|---|
+| `dbracket` | `[[ ... ]]` with `&&`, `\|\|`, `!`, `( )`, patterns with `==`/`!=`, regular expressions with `=~` (groups land in `BASH_REMATCH`), `<`/`>` on strings |
+| `arrays` | `a=(x y z)`, `a[i]=v`, `${a[i]}`, `${a[-1]}`, `"${a[@]}"`, `${#a[@]}`, `${!a[@]}`, `a+=(v)`, `x+=more`, `unset 'a[i]'`, `declare -a` |
+| `assoc` | `declare -A m`, `m[key]=v`, `declare -A m=([k]=v ...)`, `${m[$k]}`, `${!m[@]}` |
+| `local` | `local` inside functions, `declare`/`typeset` |
+| `source` | `source file` as another name for `. file` |
+| `brace` | `{a,b,c}`, `{1..10}`, `{01..10}`, `{a..z}`, `{10..1..2}` |
+| `herestring` | `cmd <<< "text"` |
+| `subst` | `${v:offset:length}`, `${v/pat/rep}`, `${v//pat/rep}`, `${v/#pat/rep}`, `${v/%pat/rep}`, `${v^}`, `${v^^}`, `${v,}`, `${v,,}`, `${!name}`, `${@:2}` |
+| `procsubst` | `<(cmd)` and `>(cmd)` |
+| `arithfor` | `for ((i = 0; i < n; i++))` and `(( expression ))` |
+
+Arithmetic understands `++`, `--`, `**`, `,`, `base#number` and array
+elements in every mode, since none of them changes a valid POSIX
+expression.
+
+With `arrays` on, completion functions written for bash work as in bash:
+they get `COMP_WORDS` and `COMP_CWORD` and answer in `COMPREPLY`.
+
+Known differences from bash: arrays are not exported to programs (bash
+does not either), `declare -i`, `-l`, `-u` are accepted but have no
+effect yet, and `=~` picks the leftmost match the way most regex engines
+do, which in rare cases differs from bash's longest match.
+
 ## Not yet
 
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- the bash-completion collection (needs arrays, see above)
+- loading the bash-completion collection automatically (with
+  `set -o bash` its scripts can be sourced by hand)
 - `fc`
 - vi editing mode
 - the segment prompt (`prompt left ...`) and `~/.fleshrc`
-- bash features such as `[[ ]]`, arrays and `local`. They will come as
-  opt-in options (`set -o bash` turns them all on)
 - character sets other than UTF-8 and plain ASCII
 
 ## Configuration

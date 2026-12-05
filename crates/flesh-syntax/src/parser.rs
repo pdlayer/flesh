@@ -49,6 +49,20 @@ pub struct Parser {
     alias_next_from: Option<usize>,
     // Spans of what the parser recognised, for syntax highlighting.
     tokens: Option<Vec<(Span, TokenKind)>>,
+    features: Features,
+}
+
+/// bash syntax the parser accepts, switched on with `set -o` options.
+/// All off is strict POSIX: `[[`, `((` and `a=(` then mean what POSIX
+/// says (or are errors), so scripts behave exactly as under dash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features {
+    pub dbracket: bool,
+    pub arrays: bool,
+    pub herestring: bool,
+    pub subst: bool,
+    pub procsubst: bool,
+    pub arithfor: bool,
 }
 
 /// What a piece of source text is, as far as highlighting cares.
@@ -76,7 +90,12 @@ impl Parser {
             alias_guard: Vec::new(),
             alias_next_from: None,
             tokens: None,
+            features: Features::default(),
         }
+    }
+
+    pub fn set_features(&mut self, f: Features) {
+        self.features = f;
     }
 
     /// A parser that also records token spans for highlighting.
@@ -111,7 +130,317 @@ impl Parser {
     fn sub_parser(&self, src: &str) -> Parser {
         let mut p = Parser::new(src);
         p.aliases = Rc::clone(&self.aliases);
+        p.features = self.features;
         p
+    }
+
+    /// Reads raw text up to the `))` that closes an arithmetic expression,
+    /// with the cursor just after the opening `((`.
+    fn read_arith_text(&mut self) -> Result<String> {
+        let begin = self.pos;
+        let mut depth = 0usize;
+        loop {
+            match self.peek() {
+                None => return self.err("unterminated arithmetic expression"),
+                Some('(') => depth += 1,
+                Some(')') if depth == 0 => {
+                    if self.peek_at(1) == Some(')') {
+                        break;
+                    }
+                    return self.err("unterminated arithmetic expression");
+                }
+                Some(')') => depth -= 1,
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        let text: String = self.s[begin..self.pos].iter().collect();
+        self.mark(begin.saturating_sub(2), self.pos + 2, TokenKind::Substitution);
+        self.pos += 2;
+        Ok(text)
+    }
+
+    fn arith_word(&self, text: &str) -> Result<Word> {
+        let mut sub = self.sub_parser(text);
+        Ok(Word { parts: sub.parse_dq_parts(true)?, span: Span::default() })
+    }
+
+    /// A subscript is an ordinary word (quotes are removed, so
+    /// `m["a key"]` names the key `a key`); indexed arrays then evaluate
+    /// it as arithmetic.
+    fn subscript_word(&self, text: &str) -> Result<Word> {
+        let mut sub = self.sub_parser(text);
+        let w = sub.parse_word_until(|_| false, true)?;
+        Ok(Word { parts: w.parts, span: Span::default() })
+    }
+
+    fn parse_arith_command(&mut self) -> Result<CompoundCommand> {
+        self.pos += 2;
+        let text = self.read_arith_text()?;
+        Ok(CompoundCommand::Arith(self.arith_word(&text)?))
+    }
+
+    fn parse_arith_for(&mut self) -> Result<CompoundCommand> {
+        self.pos += 2;
+        let text = self.read_arith_text()?;
+        let mut parts: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        for c in text.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ';' if depth == 0 => {
+                    parts.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        parts.push(cur);
+        if parts.len() != 3 {
+            return self.err("for ((: expected three expressions separated by ';'");
+        }
+        self.skip_blanks();
+        if self.peek() == Some(';') {
+            self.consume(1, TokenKind::Operator);
+        }
+        self.expect_reserved("do")?;
+        let body = self.parse_list(&["done"], false)?;
+        self.expect_reserved("done")?;
+        Ok(CompoundCommand::ArithFor {
+            init: self.arith_word(&parts[0])?,
+            cond: self.arith_word(&parts[1])?,
+            step: self.arith_word(&parts[2])?,
+            body,
+        })
+    }
+
+    fn skip_cond_space(&mut self) {
+        loop {
+            self.skip_blanks();
+            if self.peek() == Some('\n') {
+                self.newline();
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn parse_cond(&mut self) -> Result<CompoundCommand> {
+        self.consume(2, TokenKind::Keyword);
+        let e = self.cond_or()?;
+        self.skip_cond_space();
+        if !self.word_at("]]") {
+            return self.err("expected ']]'");
+        }
+        self.consume(2, TokenKind::Keyword);
+        Ok(CompoundCommand::Cond(e))
+    }
+
+    fn cond_or(&mut self) -> Result<CondExpr> {
+        let mut l = self.cond_and()?;
+        loop {
+            self.skip_cond_space();
+            if !self.starts_with("||") {
+                return Ok(l);
+            }
+            self.consume(2, TokenKind::Operator);
+            let r = self.cond_and()?;
+            l = CondExpr::Or(Box::new(l), Box::new(r));
+        }
+    }
+
+    fn cond_and(&mut self) -> Result<CondExpr> {
+        let mut l = self.cond_not()?;
+        loop {
+            self.skip_cond_space();
+            if !self.starts_with("&&") {
+                return Ok(l);
+            }
+            self.consume(2, TokenKind::Operator);
+            let r = self.cond_not()?;
+            l = CondExpr::And(Box::new(l), Box::new(r));
+        }
+    }
+
+    fn cond_not(&mut self) -> Result<CondExpr> {
+        self.skip_cond_space();
+        if self.word_at("!") {
+            self.consume(1, TokenKind::Operator);
+            return Ok(CondExpr::Not(Box::new(self.cond_not()?)));
+        }
+        self.cond_primary()
+    }
+
+    fn cond_word(&mut self) -> Result<Word> {
+        self.skip_cond_space();
+        if self.at_end() || self.word_at("]]") || self.starts_with("&&") || self.starts_with("||") {
+            return self.unexpected();
+        }
+        let w = self.parse_word()?;
+        self.mark(w.span.start, w.span.end, TokenKind::Argument);
+        Ok(w)
+    }
+
+    /// The right side of `=~`: bash lets regex groups and `|` stand
+    /// unquoted there, so it is read up to the next blank outside
+    /// parentheses.
+    fn cond_regex_word(&mut self) -> Result<Word> {
+        self.skip_cond_space();
+        let start = self.pos;
+        let mut depth = 0usize;
+        while let Some(c) = self.peek() {
+            match c {
+                ' ' | '\t' | '\n' if depth == 0 => break,
+                '(' => depth += 1,
+                ')' if depth == 0 => break,
+                ')' => depth -= 1,
+                '\\' => self.pos += 1,
+                '\'' | '"' => {
+                    self.pos += 1;
+                    while self.peek().is_some_and(|x| x != c) {
+                        if c == '"' && self.peek() == Some('\\') {
+                            self.pos += 1;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        let end = self.pos.min(self.s.len());
+        self.pos = end;
+        let text: String = self.s[start..end].iter().collect();
+        if text.is_empty() {
+            return self.unexpected();
+        }
+        self.mark(start, end, TokenKind::String);
+        let mut sub = self.sub_parser(&text);
+        let w = sub.parse_word_until(|_| false, true)?;
+        Ok(Word { parts: w.parts, span: Span { start, end } })
+    }
+
+    fn cond_primary(&mut self) -> Result<CondExpr> {
+        self.skip_cond_space();
+        if self.peek() == Some('(') {
+            self.consume(1, TokenKind::Operator);
+            let e = self.cond_or()?;
+            self.skip_cond_space();
+            if self.peek() != Some(')') {
+                return self.err("expected ')'");
+            }
+            self.consume(1, TokenKind::Operator);
+            return Ok(e);
+        }
+        const UNARY: &[&str] = &[
+            "-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s", "-t", "-u", "-w", "-x", "-G", "-L",
+            "-N", "-O", "-S", "-z", "-n", "-v", "-o",
+        ];
+        if let Some(op) = UNARY.iter().find(|op| self.word_at(op)) {
+            let save = self.pos;
+            self.consume(2, TokenKind::Operator);
+            self.skip_cond_space();
+            if !(self.word_at("]]") || self.starts_with("&&") || self.starts_with("||") || self.peek() == Some(')')) {
+                let w = self.cond_word()?;
+                return Ok(CondExpr::Unary(op.to_string(), w));
+            }
+            self.pos = save;
+        }
+        let left = self.cond_word()?;
+        self.skip_blanks();
+        const BINARY: &[&str] =
+            &["==", "!=", "=~", "=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
+        if self.starts_with("<") || self.starts_with(">") {
+            let op = self.peek().unwrap().to_string();
+            self.consume(1, TokenKind::Operator);
+            let right = self.cond_word()?;
+            return Ok(CondExpr::Binary(left, op, right));
+        }
+        if let Some(op) = BINARY.iter().find(|op| self.word_at(op)) {
+            self.consume(op.len(), TokenKind::Operator);
+            let right = if *op == "=~" { self.cond_regex_word()? } else { self.cond_word()? };
+            return Ok(CondExpr::Binary(left, op.to_string(), right));
+        }
+        Ok(CondExpr::Word(left))
+    }
+
+    /// Recognises `name=`, `name+=`, `name[sub]=` at the cursor (bash forms
+    /// only with arrays on) and parses the whole assignment, including an
+    /// `(a b c)` array value.
+    fn try_parse_assignment(&mut self) -> Result<Option<(Assignment, Span)>> {
+        if !self.features.arrays {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let mut p = self.pos;
+        while self.s.get(p).is_some_and(|c| *c == '_' || c.is_ascii_alphanumeric()) {
+            p += 1;
+        }
+        let name: String = self.s[start..p].iter().collect();
+        if !is_name(&name) {
+            return Ok(None);
+        }
+        let mut index_text = None;
+        if self.s.get(p) == Some(&'[') {
+            let mut depth = 0;
+            let open = p;
+            loop {
+                match self.s.get(p) {
+                    None | Some('\n') => return Ok(None),
+                    Some('[') => depth += 1,
+                    Some(']') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                p += 1;
+            }
+            index_text = Some(self.s[open + 1..p].iter().collect::<String>());
+            p += 1;
+        }
+        let append = self.s.get(p) == Some(&'+');
+        if append {
+            p += 1;
+        }
+        if self.s.get(p) != Some(&'=') {
+            return Ok(None);
+        }
+        self.mark(start, p + 1, TokenKind::Assignment);
+        self.pos = p + 1;
+        let index = match index_text {
+            Some(t) => Some(self.subscript_word(&t)?),
+            None => None,
+        };
+        if self.peek() == Some('(') && index.is_none() {
+            self.consume(1, TokenKind::Operator);
+            let mut items = Vec::new();
+            loop {
+                self.skip_space_and_newlines();
+                match self.peek() {
+                    None => return self.err("unterminated array assignment"),
+                    Some(')') => {
+                        self.consume(1, TokenKind::Operator);
+                        break;
+                    }
+                    _ => {
+                        let w = self.parse_word()?;
+                        self.mark(w.span.start, w.span.end, TokenKind::Argument);
+                        items.push(w);
+                    }
+                }
+            }
+            let a = Assignment { name, value: Word::default(), index: None, array: Some(items), append };
+            return Ok(Some((a, Span { start, end: self.pos })));
+        }
+        let value = self.parse_word_until(|c| matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'), true)?;
+        let a = Assignment { name, value, index, array: None, append };
+        Ok(Some((a, Span { start, end: self.pos })))
     }
 
     /// Replaces an alias name at the cursor with its value, directly in the
@@ -425,6 +754,11 @@ impl Parser {
         }
         match self.peek() {
             None => return self.err("unexpected end of file"),
+            Some('(') if self.features.arithfor && self.peek_at(1) == Some('(') => {
+                let c = self.parse_arith_command()?;
+                let redirects = self.parse_redirects()?;
+                return Ok(Command::Compound(c, redirects));
+            }
             Some('(') => {
                 self.consume(1, TokenKind::Operator);
                 let body = self.parse_list(&[")"], false)?;
@@ -434,6 +768,11 @@ impl Parser {
             }
             Some(c) if matches!(c, ';' | '&' | '|' | ')' | '\n') => return self.unexpected(),
             _ => {}
+        }
+        if self.features.dbracket && self.word_at("[[") {
+            let c = self.parse_cond()?;
+            let redirects = self.parse_redirects()?;
+            return Ok(Command::Compound(c, redirects));
         }
         let compound = match self.reserved_here() {
             None => return self.parse_simple(),
@@ -499,6 +838,9 @@ impl Parser {
     fn parse_for(&mut self) -> Result<CompoundCommand> {
         self.consume(3, TokenKind::Keyword);
         self.skip_blanks();
+        if self.features.arithfor && self.starts_with("((") {
+            return self.parse_arith_for();
+        }
         let start = self.pos;
         while let Some(c) = self.peek() {
             if c == '_' || c.is_ascii_alphanumeric() {
@@ -632,6 +974,25 @@ impl Parser {
                     continue;
                 }
             }
+            let declaration = sc.words.first().and_then(|w| w.as_literal()).is_some_and(|n| matches!(n, "local" | "declare" | "typeset" | "readonly" | "export"));
+            if sc.words.is_empty() || declaration {
+                if let Some((a, span)) = self.try_parse_assignment()? {
+                    if sc.words.is_empty() {
+                        sc.assignments.push(a);
+                    } else if a.array.is_some() {
+                        // The builtin sees just the name; the array value is
+                        // assigned after it ran (so `local` scopes it first).
+                        sc.words.push(Word { parts: vec![WordPart::Literal(a.name.clone())], span });
+                        sc.decl_assignments.push(a);
+                    } else {
+                        let text: String = self.s[span.start..span.end].iter().collect();
+                        let mut sub = self.sub_parser(&text);
+                        let w = sub.parse_word_until(|_| false, true)?;
+                        sc.words.push(Word { parts: w.parts, span });
+                    }
+                    continue;
+                }
+            }
             let w = self.parse_word()?;
             if sc.words.is_empty() {
                 if let Some(a) = split_assignment(&w) {
@@ -666,6 +1027,18 @@ impl Parser {
                 incomplete: false,
             })?);
             self.pos = p;
+        }
+        if self.features.procsubst && (self.starts_with("<(") || self.starts_with(">(")) {
+            self.pos = save;
+            return Ok(None);
+        }
+        if self.features.herestring && self.starts_with("<<<") {
+            self.pos += 3;
+            self.mark(save, self.pos, TokenKind::Redirect);
+            self.skip_blanks();
+            let target = self.parse_word()?;
+            self.mark(target.span.start, target.span.end, TokenKind::String);
+            return Ok(Some(Redirect { fd, op: RedirOp::HereString, target }));
         }
         let ops: &[(&str, RedirOp)] = &[
             ("<<-", RedirOp::HereDoc),
@@ -758,6 +1131,17 @@ impl Parser {
             }
         }
         while let Some(c) = self.peek() {
+            if self.features.procsubst && (c == '<' || c == '>') && self.peek_at(1) == Some('(') {
+                flush(&mut lit, &mut parts);
+                let open = self.pos;
+                self.pos += 2;
+                let prog = self.parse_list(&[")"], true)?;
+                self.pos += 1;
+                self.mark(open, open + 2, TokenKind::Substitution);
+                self.mark(self.pos - 1, self.pos, TokenKind::Substitution);
+                parts.push(WordPart::ProcSubst { output: c == '>', prog });
+                continue;
+            }
             if stop(c) {
                 break;
             }
@@ -951,12 +1335,12 @@ impl Parser {
                 while self.peek().is_some_and(|c| c == '_' || c.is_ascii_alphanumeric()) {
                     self.pos += 1;
                 }
-                let name = self.s[begin..self.pos].iter().collect();
-                Ok(Some(WordPart::Param(Param { name, op: ParamOp::Plain })))
+                let name: String = self.s[begin..self.pos].iter().collect();
+                Ok(Some(WordPart::Param(Param::plain(name))))
             }
             Some(c) if c.is_ascii_digit() || "@*#?-$!".contains(c) => {
                 self.pos += 2;
-                Ok(Some(WordPart::Param(Param { name: c.to_string(), op: ParamOp::Plain })))
+                Ok(Some(WordPart::Param(Param::plain(c.to_string()))))
             }
             _ => Ok(None),
         }
@@ -981,21 +1365,120 @@ impl Parser {
         self.s[begin..self.pos].iter().collect()
     }
 
+    /// `[...]` after a parameter name, with the cursor on `[`.
+    fn parse_subscript(&mut self) -> Result<Word> {
+        let open = self.pos;
+        let mut depth = 0;
+        loop {
+            match self.peek() {
+                None => return self.err("unterminated subscript"),
+                Some('[') => depth += 1,
+                Some(']') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        let text: String = self.s[open + 1..self.pos].iter().collect();
+        self.pos += 1;
+        if text == "@" || text == "*" {
+            return Ok(Word { parts: vec![WordPart::Literal(text)], span: Span::default() });
+        }
+        self.subscript_word(&text)
+    }
+
     fn parse_braced_param(&mut self) -> Result<WordPart> {
+        let bash = self.features.arrays || self.features.subst;
         // ${#name} is the length; ${#} alone is the number of parameters.
         if self.peek() == Some('#') && !matches!(self.peek_at(1), Some('}') | None) {
             let save = self.pos;
             self.pos += 1;
             let name = self.read_param_name();
+            let index = if self.features.arrays && !name.is_empty() && self.peek() == Some('[') { Some(self.parse_subscript()?) } else { None };
             if !name.is_empty() && self.peek() == Some('}') {
                 self.pos += 1;
-                return Ok(WordPart::Param(Param { name, op: ParamOp::Length }));
+                return Ok(WordPart::Param(Param { name, op: ParamOp::Length, index, indirect: false }));
             }
             self.pos = save;
+        }
+        // ${!name} (indirection) and ${!a[@]} (keys) in bash mode.
+        let mut indirect = false;
+        if bash && self.peek() == Some('!') && !matches!(self.peek_at(1), Some('}') | None) {
+            self.pos += 1;
+            indirect = true;
         }
         let name = self.read_param_name();
         if name.is_empty() {
             return self.err("bad substitution");
+        }
+        let index = if self.features.arrays && self.peek() == Some('[') { Some(self.parse_subscript()?) } else { None };
+        let all_keys = indirect && index.as_ref().and_then(|w| w.as_literal()).is_some_and(|t| t == "@" || t == "*");
+        let mk = |op: ParamOp, index: Option<Word>| {
+            if all_keys {
+                WordPart::Param(Param { name: name.clone(), op: ParamOp::Keys, index, indirect: false })
+            } else {
+                WordPart::Param(Param { name: name.clone(), op, index, indirect })
+            }
+        };
+        if self.features.subst {
+            match self.peek() {
+                Some(':') if !matches!(self.peek_at(1), Some('-' | '=' | '?' | '+')) => {
+                    self.pos += 1;
+                    let offset = self.parse_word_until(|c| c == ':' || c == '}', true)?;
+                    let length = if self.peek() == Some(':') {
+                        self.pos += 1;
+                        Some(self.parse_word_until(|c| c == '}', true)?)
+                    } else {
+                        None
+                    };
+                    if self.peek() != Some('}') {
+                        return self.err("unterminated parameter expansion");
+                    }
+                    self.pos += 1;
+                    return Ok(mk(ParamOp::Substring { offset, length }, index));
+                }
+                Some('/') => {
+                    self.pos += 1;
+                    let mode = match self.peek() {
+                        Some('/') => ReplaceMode::All,
+                        Some('#') => ReplaceMode::Prefix,
+                        Some('%') => ReplaceMode::Suffix,
+                        _ => ReplaceMode::First,
+                    };
+                    if mode != ReplaceMode::First {
+                        self.pos += 1;
+                    }
+                    let pattern = self.parse_word_until(|c| c == '/' || c == '}', true)?;
+                    let with = if self.peek() == Some('/') {
+                        self.pos += 1;
+                        self.parse_word_until(|c| c == '}', true)?
+                    } else {
+                        Word::default()
+                    };
+                    if self.peek() != Some('}') {
+                        return self.err("unterminated parameter expansion");
+                    }
+                    self.pos += 1;
+                    return Ok(mk(ParamOp::Replace { mode, pattern, with }, index));
+                }
+                Some(c @ ('^' | ',')) => {
+                    self.pos += 1;
+                    let all = self.peek() == Some(c);
+                    if all {
+                        self.pos += 1;
+                    }
+                    if self.peek() != Some('}') {
+                        return self.err("bad substitution");
+                    }
+                    self.pos += 1;
+                    return Ok(mk(ParamOp::Case { upper: c == '^', all }, index));
+                }
+                _ => {}
+            }
         }
         let null = self.peek() == Some(':');
         if null {
@@ -1005,7 +1488,7 @@ impl Parser {
         let op = match op_char {
             Some('}') if !null => {
                 self.pos += 1;
-                return Ok(WordPart::Param(Param { name, op: ParamOp::Plain }));
+                return Ok(mk(ParamOp::Plain, index));
             }
             Some(c @ ('-' | '=' | '?' | '+')) => {
                 self.pos += 1;
@@ -1033,7 +1516,7 @@ impl Parser {
             None => return self.err("unterminated parameter expansion"),
             _ => return self.err("bad substitution"),
         };
-        Ok(WordPart::Param(Param { name, op }))
+        Ok(mk(op, index))
     }
 
     fn parse_brace_word(&mut self) -> Result<Word> {
@@ -1090,7 +1573,7 @@ fn split_assignment(w: &Word) -> Option<Assignment> {
         parts.push(WordPart::Literal(rest.to_string()));
     }
     parts.extend(w.parts[1..].iter().cloned());
-    Some(Assignment { name: name.to_string(), value: Word { parts, span: w.span } })
+    Some(Assignment::scalar(name.to_string(), Word { parts, span: w.span }))
 }
 
 /// The delimiter text after quote removal, and whether any part was quoted

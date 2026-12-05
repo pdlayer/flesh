@@ -1,0 +1,284 @@
+//! A small POSIX extended regular expression engine for `[[ =~ ]]`.
+//! Written here rather than pulled in as a dependency; it covers what
+//! scripts use: . [] [^] [:class:] * + ? {n,m} | () ^ $ and the common
+//! \d \w \s shorthands. Matching is backtracking, leftmost-first.
+
+#[derive(Debug, Clone)]
+enum Node {
+    Char(char),
+    Any,
+    Class(bool, Vec<Item>),
+    Start,
+    End,
+    Group(Box<Node>, usize),
+    Alt(Vec<Node>),
+    Concat(Vec<Node>),
+    Repeat(Box<Node>, usize, Option<usize>),
+}
+
+#[derive(Debug, Clone)]
+enum Item {
+    One(char),
+    Range(char, char),
+    Named(String),
+}
+
+pub struct Regex {
+    root: Node,
+    groups: usize,
+}
+
+struct P<'a> {
+    c: &'a [char],
+    i: usize,
+    groups: usize,
+}
+
+impl P<'_> {
+    fn alt(&mut self) -> Result<Node, String> {
+        let mut alts = vec![self.concat()?];
+        while self.c.get(self.i) == Some(&'|') {
+            self.i += 1;
+            alts.push(self.concat()?);
+        }
+        Ok(if alts.len() == 1 { alts.pop().unwrap() } else { Node::Alt(alts) })
+    }
+
+    fn concat(&mut self) -> Result<Node, String> {
+        let mut items = Vec::new();
+        while let Some(&c) = self.c.get(self.i) {
+            if c == '|' || c == ')' {
+                break;
+            }
+            let atom = self.atom()?;
+            items.push(self.quantified(atom)?);
+        }
+        Ok(Node::Concat(items))
+    }
+
+    fn quantified(&mut self, mut atom: Node) -> Result<Node, String> {
+        loop {
+            let (min, max) = match self.c.get(self.i) {
+                Some('*') => (0, None),
+                Some('+') => (1, None),
+                Some('?') => (0, Some(1)),
+                Some('{') => {
+                    let close = self.c[self.i..].iter().position(|&c| c == '}').ok_or("unterminated {")?;
+                    let body: String = self.c[self.i + 1..self.i + close].iter().collect();
+                    let (a, b) = match body.split_once(',') {
+                        Some((a, b)) => (a.trim().parse().map_err(|_| "bad {}")?, if b.trim().is_empty() { None } else { Some(b.trim().parse().map_err(|_| "bad {}")?) }),
+                        None => {
+                            let n: usize = body.trim().parse().map_err(|_| "bad {}")?;
+                            (n, Some(n))
+                        }
+                    };
+                    self.i += close;
+                    (a, b)
+                }
+                _ => return Ok(atom),
+            };
+            self.i += 1;
+            atom = Node::Repeat(Box::new(atom), min, max);
+        }
+    }
+
+    fn atom(&mut self) -> Result<Node, String> {
+        let c = self.c[self.i];
+        self.i += 1;
+        Ok(match c {
+            '.' => Node::Any,
+            '^' => Node::Start,
+            '$' => Node::End,
+            '(' => {
+                self.groups += 1;
+                let n = self.groups;
+                let inner = self.alt()?;
+                if self.c.get(self.i) != Some(&')') {
+                    return Err("missing )".into());
+                }
+                self.i += 1;
+                Node::Group(Box::new(inner), n)
+            }
+            '[' => self.bracket()?,
+            '\\' => {
+                let e = *self.c.get(self.i).ok_or("trailing backslash")?;
+                self.i += 1;
+                match e {
+                    'd' => Node::Class(false, vec![Item::Named("digit".into())]),
+                    'D' => Node::Class(true, vec![Item::Named("digit".into())]),
+                    'w' => Node::Class(false, vec![Item::Named("alnum".into()), Item::One('_')]),
+                    'W' => Node::Class(true, vec![Item::Named("alnum".into()), Item::One('_')]),
+                    's' => Node::Class(false, vec![Item::Named("space".into())]),
+                    'S' => Node::Class(true, vec![Item::Named("space".into())]),
+                    'n' => Node::Char('\n'),
+                    't' => Node::Char('\t'),
+                    c => Node::Char(c),
+                }
+            }
+            c => Node::Char(c),
+        })
+    }
+
+    fn bracket(&mut self) -> Result<Node, String> {
+        let neg = self.c.get(self.i) == Some(&'^');
+        if neg {
+            self.i += 1;
+        }
+        let mut items = Vec::new();
+        let mut first = true;
+        loop {
+            let c = *self.c.get(self.i).ok_or("missing ]")?;
+            if c == ']' && !first {
+                self.i += 1;
+                break;
+            }
+            first = false;
+            if c == '[' && self.c.get(self.i + 1) == Some(&':') {
+                let rest: String = self.c[self.i + 2..].iter().collect();
+                if let Some(end) = rest.find(":]") {
+                    items.push(Item::Named(rest[..end].to_string()));
+                    self.i += 2 + rest[..end].chars().count() + 2;
+                    continue;
+                }
+            }
+            self.i += 1;
+            if self.c.get(self.i) == Some(&'-') && self.c.get(self.i + 1).is_some_and(|&x| x != ']') {
+                items.push(Item::Range(c, self.c[self.i + 1]));
+                self.i += 2;
+            } else {
+                items.push(Item::One(c));
+            }
+        }
+        Ok(Node::Class(neg, items))
+    }
+}
+
+fn named(class: &str, c: char) -> bool {
+    match class {
+        "alpha" => c.is_alphabetic(),
+        "digit" => c.is_ascii_digit(),
+        "alnum" => c.is_alphanumeric(),
+        "upper" => c.is_uppercase(),
+        "lower" => c.is_lowercase(),
+        "space" => c.is_whitespace(),
+        "blank" => c == ' ' || c == '\t',
+        "punct" => c.is_ascii_punctuation(),
+        "xdigit" => c.is_ascii_hexdigit(),
+        "cntrl" => c.is_control(),
+        "print" => !c.is_control(),
+        "graph" => !c.is_control() && !c.is_whitespace(),
+        _ => false,
+    }
+}
+
+type Caps = Vec<Option<(usize, usize)>>;
+
+impl Regex {
+    pub fn new(pattern: &str) -> Result<Regex, String> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut p = P { c: &chars, i: 0, groups: 0 };
+        let root = p.alt()?;
+        if p.i != chars.len() {
+            return Err("unmatched )".into());
+        }
+        Ok(Regex { root, groups: p.groups })
+    }
+
+    /// The first match: the whole match and each group, as char ranges.
+    pub fn captures(&self, text: &str) -> Option<Vec<Option<String>>> {
+        let s: Vec<char> = text.chars().collect();
+        for start in 0..=s.len() {
+            let mut caps: Caps = vec![None; self.groups + 1];
+            let mut end = None;
+            if self.m(&self.root, &s, start, &mut caps, &mut |i, _| {
+                end = Some(i);
+                true
+            }) {
+                let end = end.unwrap();
+                caps[0] = Some((start, end));
+                return Some(caps.iter().map(|c| c.map(|(a, b)| s[a..b].iter().collect())).collect());
+            }
+        }
+        None
+    }
+
+    fn m(&self, n: &Node, s: &[char], i: usize, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+        match n {
+            Node::Char(c) => s.get(i) == Some(c) && k(i + 1, caps),
+            Node::Any => i < s.len() && s[i] != '\n' && k(i + 1, caps),
+            Node::Class(neg, items) => {
+                let Some(&c) = s.get(i) else { return false };
+                let hit = items.iter().any(|it| match it {
+                    Item::One(x) => *x == c,
+                    Item::Range(a, b) => *a <= c && c <= *b,
+                    Item::Named(n) => named(n, c),
+                });
+                hit != *neg && k(i + 1, caps)
+            }
+            Node::Start => i == 0 && k(i, caps),
+            Node::End => i == s.len() && k(i, caps),
+            Node::Group(inner, idx) => {
+                let idx = *idx;
+                let saved = caps[idx];
+                let ok = self.m(inner, s, i, caps, &mut |j, caps: &mut Caps| {
+                    let before = caps[idx];
+                    caps[idx] = Some((i, j));
+                    if k(j, caps) {
+                        return true;
+                    }
+                    caps[idx] = before;
+                    false
+                });
+                if !ok {
+                    caps[idx] = saved;
+                }
+                ok
+            }
+            Node::Alt(alts) => alts.iter().any(|a| self.m(a, s, i, caps, k)),
+            Node::Concat(items) => self.seq(items, s, i, caps, k),
+            Node::Repeat(inner, min, max) => self.rep(inner, *min, *max, 0, s, i, caps, k),
+        }
+    }
+
+    fn seq(&self, items: &[Node], s: &[char], i: usize, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+        match items.split_first() {
+            None => k(i, caps),
+            Some((first, rest)) => self.m(first, s, i, caps, &mut |j, caps: &mut Caps| self.seq(rest, s, j, caps, k)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rep(&self, n: &Node, min: usize, max: Option<usize>, count: usize, s: &[char], i: usize, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+        // Greedy: try one more repetition first. An iteration that consumes
+        // nothing ends the loop, or `(a*)*` would never finish.
+        if max.is_none_or(|m| count < m) {
+            let more = self.m(n, s, i, caps, &mut |j, caps: &mut Caps| j > i && self.rep(n, min, max, count + 1, s, j, caps, k));
+            if more {
+                return true;
+            }
+        }
+        count >= min && k(i, caps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Regex;
+
+    fn caps(p: &str, t: &str) -> Option<Vec<Option<String>>> {
+        Regex::new(p).unwrap().captures(t)
+    }
+
+    #[test]
+    fn matches() {
+        assert!(caps("^a.c$", "abc").is_some());
+        assert!(caps("^a.c$", "abcd").is_none());
+        assert_eq!(caps("([0-9]+)-([a-z]+)", "id 42-ab!").unwrap(), [Some("42-ab".into()), Some("42".into()), Some("ab".into())]);
+        assert!(caps("^(foo|bar)+$", "foobarfoo").is_some());
+        assert!(caps("^x{2,3}$", "xxxx").is_none());
+        assert!(caps("^[[:alpha:]_][[:alnum:]_]*$", "_ab1").is_some());
+        assert!(caps("^[^a-c]$", "d").is_some());
+        assert!(caps(r"^\d+\.\d+$", "3.14").is_some());
+        assert!(caps("(a*)*b", "aaab").is_some());
+    }
+}

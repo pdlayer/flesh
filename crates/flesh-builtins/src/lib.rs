@@ -3,6 +3,7 @@
 mod color;
 pub mod complete;
 mod control;
+mod declare;
 mod fs;
 mod history;
 mod io;
@@ -60,6 +61,10 @@ pub fn register(sh: &mut Shell) {
         ("history", history::history),
         ("prompt", prompt::prompt),
         ("complete", complete::complete),
+        ("local", declare::local),
+        ("declare", declare::declare),
+        ("typeset", declare::declare),
+        ("source", control::dot),
         ("compgen", complete::compgen),
     ];
     for (name, f) in special {

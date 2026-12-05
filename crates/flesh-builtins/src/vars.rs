@@ -69,6 +69,14 @@ pub fn unset(sh: &mut Shell, args: &[String]) -> i32 {
     for n in names {
         if functions {
             sh.unset_function(n);
+        } else if let Some((name, rest)) = n.split_once('[').filter(|_| n.ends_with(']') && sh.is_array(n.split('[').next().unwrap_or(""))) {
+            let key = &rest[..rest.len() - 1];
+            if key == "@" || key == "*" {
+                let _ = sh.unset_var(name);
+                continue;
+            }
+            let key = if sh.is_assoc(name) { key.to_string() } else { flesh_exec::parse_number(key).map(|v| v.to_string()).unwrap_or_else(|| key.to_string()) };
+            sh.unset_element(name, &key);
         } else if let Err(e) = sh.unset_var(n) {
             sh.error(&format!("unset: {}", e.0));
             st = 1;

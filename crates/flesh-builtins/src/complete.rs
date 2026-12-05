@@ -39,6 +39,8 @@ pub struct Context<'a> {
     pub command: &'a str,
     pub word: &'a str,
     pub prev: &'a str,
+    /// All words of the command line, for COMP_WORDS.
+    pub words: &'a [String],
 }
 
 fn read_names(path: &str, field: usize) -> Vec<String> {
@@ -167,15 +169,25 @@ pub fn action_words(sh: &Shell, action: &str, word: &str) -> Vec<String> {
 /// candidates. bash collects COMPREPLY instead; flesh has no arrays yet, so
 /// a function prints its candidates, e.g. with `compgen -W ... -- "$2"`.
 fn run_helper(sh: &Shell, helper: &str, ctx: &Context) -> Vec<String> {
+    // With arrays on, bash-style functions work too: they get COMP_WORDS
+    // and their COMPREPLY is printed after they return.
+    let (words, reply) = if sh.opts.arrays {
+        let w: Vec<String> = ctx.words.iter().map(|w| shell_quote(w)).collect();
+        (format!("COMP_WORDS=({}); COMPREPLY=(); ", w.join(" ")), "; printf '%s\n' \"${COMPREPLY[@]}\"".to_string())
+    } else {
+        (String::new(), String::new())
+    };
     let src = format!(
-        "COMP_LINE={}; COMP_POINT={}; COMP_CWORD={}; COMP_KEY=9; COMP_TYPE=9; {} {} {} {}",
+        "{}COMP_LINE={}; COMP_POINT={}; COMP_CWORD={}; COMP_KEY=9; COMP_TYPE=9; {} {} {} {}{}",
+        words,
         shell_quote(ctx.line),
         ctx.point,
         ctx.cword,
         helper,
         shell_quote(ctx.command),
         shell_quote(ctx.word),
-        shell_quote(ctx.prev)
+        shell_quote(ctx.prev),
+        reply
     );
     sh.capture_detached(&src, 3).lines().map(str::to_string).filter(|l| !l.is_empty()).collect()
 }
@@ -383,7 +395,7 @@ pub fn compgen(sh: &mut Shell, args: &[String]) -> i32 {
         }
     };
     let word = rest.first().cloned().unwrap_or_default();
-    let ctx = Context { line: "", point: 0, cword: 0, command: "", word: &word, prev: "" };
+    let ctx = Context { line: "", point: 0, cword: 0, command: "", word: &word, prev: "", words: &[] };
     let found = generate(sh, &spec, &word, Some(&ctx));
     if found.is_empty() {
         return 1;

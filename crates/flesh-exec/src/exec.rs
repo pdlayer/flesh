@@ -186,7 +186,11 @@ impl Shell {
     /// an external program can replace it instead of forking again.
     fn run_command(&mut self, cmd: &Command, in_child: bool) -> i32 {
         let st = match cmd {
-            Command::Simple(sc) => self.run_simple(sc, in_child),
+            Command::Simple(sc) => {
+                let st = self.run_simple(sc, in_child);
+                self.close_procsubst();
+                st
+            }
             Command::Compound(cc, redirs) => {
                 let saved = match self.apply_redirects(redirs) {
                     Ok(s) => s,
@@ -288,6 +292,66 @@ impl Shell {
                 self.loop_depth -= 1;
                 st
             }
+            CompoundCommand::Cond(e) => {
+                let st = match self.eval_cond(e) {
+                    Ok(true) => 0,
+                    Ok(false) => 1,
+                    Err(e) => {
+                        self.error(&e.0);
+                        2
+                    }
+                };
+                self.check_errexit(st);
+                st
+            }
+            CompoundCommand::Arith(w) => {
+                let st = match self.expand_string(w).map_err(|e| e.0).and_then(|t| crate::arith::eval(self, &t)) {
+                    Ok(v) => (v == 0) as i32,
+                    Err(e) => {
+                        self.error(&format!("((: {}", e));
+                        1
+                    }
+                };
+                self.check_errexit(st);
+                st
+            }
+            CompoundCommand::ArithFor { init, cond, step, body } => {
+                let eval = |sh: &mut Self, w: &Word, empty: i64| -> Result<i64, String> {
+                    let t = sh.expand_string(w).map_err(|e| e.0)?;
+                    if t.trim().is_empty() {
+                        return Ok(empty);
+                    }
+                    crate::arith::eval(sh, &t)
+                };
+                if let Err(e) = eval(self, init, 0) {
+                    self.error(&format!("for: {}", e));
+                    return 1;
+                }
+                self.loop_depth += 1;
+                let mut st = 0;
+                loop {
+                    match eval(self, cond, 1) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.error(&format!("for: {}", e));
+                            st = 1;
+                            break;
+                        }
+                    }
+                    st = self.run_program(body);
+                    if self.loop_control() {
+                        break;
+                    }
+                    if let Err(e) = eval(self, step, 0) {
+                        self.error(&format!("for: {}", e));
+                        st = 1;
+                        break;
+                    }
+                }
+                self.loop_depth -= 1;
+                st
+            }
             CompoundCommand::Case { word, arms } => {
                 let subject = match self.expand_string(word) {
                     Ok(s) => s,
@@ -342,12 +406,76 @@ impl Shell {
         2
     }
 
+    /// Expands plain `name=value` assignments to pairs, and performs the
+    /// bash forms (`a[i]=`, `a=(...)`, `+=`) right away: those cannot be
+    /// temporary for one command anyway.
     fn expand_assignments(&mut self, assigns: &[Assignment]) -> Result<Vec<(String, String)>, ExpandError> {
         let mut out = Vec::with_capacity(assigns.len());
         for a in assigns {
-            out.push((a.name.clone(), self.expand_string(&a.value)?));
+            if a.index.is_none() && a.array.is_none() && !a.append {
+                out.push((a.name.clone(), self.expand_string(&a.value)?));
+                continue;
+            }
+            if let Err(e) = self.apply_bash_assignment(a)? {
+                self.error(&e);
+            }
         }
         Ok(out)
+    }
+
+    /// Ok(Err(msg)) for a variable error (read-only and the like), Err for
+    /// an expansion error.
+    pub(crate) fn apply_bash_assignment(&mut self, a: &Assignment) -> Result<Result<(), String>, ExpandError> {
+        if let Some(items) = &a.array {
+            let mut values: Vec<(Option<String>, String)> = Vec::new();
+            for w in items {
+                // `[key]=value` inside an array literal.
+                if let Some(WordPart::Literal(first)) = w.parts.first() {
+                    if let (true, Some(close)) = (first.starts_with('['), first.find("]=")) {
+                        let key_word = Word { parts: vec![WordPart::Literal(first[1..close].to_string())], span: w.span };
+                        let key = if self.is_assoc(&a.name) {
+                            self.expand_string(&key_word)?
+                        } else {
+                            let t = self.expand_string(&key_word)?;
+                            crate::arith::eval(self, &t).map_err(ExpandError)?.to_string()
+                        };
+                        let mut parts = Vec::new();
+                        if close + 2 < first.len() {
+                            parts.push(WordPart::Literal(first[close + 2..].to_string()));
+                        }
+                        parts.extend(w.parts[1..].iter().cloned());
+                        let value = self.expand_string(&Word { parts, span: w.span })?;
+                        values.push((Some(key), value));
+                        continue;
+                    }
+                }
+                for f in self.expand_words(std::slice::from_ref(w))? {
+                    values.push((None, f));
+                }
+            }
+            return Ok(self.set_array(&a.name, values, a.append).map_err(|e| e.0));
+        }
+        let value = self.expand_string(&a.value)?;
+        if let Some(idx) = &a.index {
+            let text = self.expand_string(idx)?;
+            let key = if self.is_assoc(&a.name) { text } else { crate::arith::eval(self, &text).map_err(ExpandError)?.to_string() };
+            return Ok(self.set_element(&a.name, &key, &value, a.append).map_err(|e| e.0));
+        }
+        let value = if a.append { format!("{}{}", self.get_var(&a.name).unwrap_or_default(), value) } else { value };
+        if a.append && self.is_array(&a.name) {
+            return Ok(self.set_element(&a.name, "0", &value, false).map_err(|e| e.0));
+        }
+        Ok(self.set_var(&a.name, &value).map_err(|e| e.0))
+    }
+
+    /// `local a=(1 2)`: array values given to declaration builtins.
+    fn apply_decl_assignments(&mut self, sc: &SimpleCommand) {
+        for a in &sc.decl_assignments {
+            match self.apply_bash_assignment(a) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) | Err(ExpandError(e)) => self.error(&e),
+            }
+        }
     }
 
     fn trace(&self, assigns: &[(String, String)], words: &[String]) {
@@ -412,6 +540,7 @@ impl Shell {
                 }
             };
             let st = (b.run)(self, &words);
+            self.apply_decl_assignments(sc);
             // `exec` with only redirections changes the shell's own fds.
             if name == "exec" && words.len() == 1 {
                 saved.forget();
@@ -445,6 +574,7 @@ impl Shell {
             let st = match self.apply_redirects(&sc.redirects) {
                 Ok(saved) => {
                     let st = (b.run)(self, &words);
+                    self.apply_decl_assignments(sc);
                     self.restore_fds(saved);
                     st
                 }
@@ -499,7 +629,13 @@ impl Shell {
     pub fn call_function(&mut self, f: &FunctionDef, args: &[String]) -> i32 {
         let saved = std::mem::replace(&mut self.positional, args.to_vec());
         self.func_depth += 1;
+        self.local_frames.push(Vec::new());
         let mut st = self.run_command(&f.body, false);
+        if let Some(frame) = self.local_frames.pop() {
+            for (name, var) in frame.into_iter().rev() {
+                self.restore_var(&name, var);
+            }
+        }
         self.func_depth -= 1;
         self.positional = saved;
         if self.flow == Flow::Return {
