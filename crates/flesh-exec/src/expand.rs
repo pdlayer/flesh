@@ -64,12 +64,25 @@ impl Shell {
         let fields = self.split_fields(&buf.pieces);
         let mut out = Vec::new();
         for f in fields {
-            let has_glob = !self.opts.noglob && f.iter().any(|ch| !ch.quoted && matches!(ch.c, '*' | '?' | '['));
+            let extglob = self.opts.extglob;
+            let has_glob = !self.opts.noglob
+                && f.iter().enumerate().any(|(i, ch)| {
+                    !ch.quoted
+                        && (matches!(ch.c, '*' | '?' | '[')
+                            || (extglob && matches!(ch.c, '+' | '@' | '!') && f.get(i + 1).is_some_and(|n| n.c == '(' && !n.quoted)))
+                });
             if has_glob {
                 let pat = to_pattern(&f);
-                let found = pattern::glob(&pat);
+                let found = pattern::glob_with(&pat, self.opts.glob_opts());
                 if !found.is_empty() {
                     out.extend(found);
+                    continue;
+                }
+                if self.opts.failglob {
+                    self.glob_failed = true;
+                    return Err(ExpandError(format!("no match: {}", f.iter().map(|ch| ch.c).collect::<String>())));
+                }
+                if self.opts.nullglob {
                     continue;
                 }
             }
@@ -259,16 +272,16 @@ impl Shell {
                 }
                 ParamOp::TrimPrefix { longest, pattern } => {
                     let pat = self.expand_pattern(pattern)?;
-                    items.iter().map(|v| trim_prefix(v, &pat, *longest)).collect()
+                    { let mo = self.opts.match_opts(false); items.iter().map(|v| trim_prefix(v, &pat, *longest, mo)).collect() }
                 }
                 ParamOp::TrimSuffix { longest, pattern } => {
                     let pat = self.expand_pattern(pattern)?;
-                    items.iter().map(|v| trim_suffix(v, &pat, *longest)).collect()
+                    { let mo = self.opts.match_opts(false); items.iter().map(|v| trim_suffix(v, &pat, *longest, mo)).collect() }
                 }
                 ParamOp::Replace { mode, pattern, with } => {
                     let pat = self.expand_pattern(pattern)?;
                     let w = self.expand_string(with)?;
-                    items.iter().map(|v| crate::bash::replace(v, &pat, &w, *mode)).collect()
+                    { let mo = self.opts.match_opts(false); items.iter().map(|v| crate::bash::replace(v, &pat, &w, *mode, mo)).collect() }
                 }
                 ParamOp::Case { upper, all } => items.iter().map(|v| crate::bash::change_case(v, *upper, *all)).collect(),
                 // Default and friends treat the list as one string.
@@ -349,12 +362,12 @@ impl Shell {
             ParamOp::TrimPrefix { longest, pattern } => {
                 let v = self.require(&p.name, val.clone())?;
                 let pat = self.expand_pattern(pattern)?;
-                trim_prefix(&v, &pat, *longest)
+                trim_prefix(&v, &pat, *longest, self.opts.match_opts(false))
             }
             ParamOp::TrimSuffix { longest, pattern } => {
                 let v = self.require(&p.name, val.clone())?;
                 let pat = self.expand_pattern(pattern)?;
-                trim_suffix(&v, &pat, *longest)
+                trim_suffix(&v, &pat, *longest, self.opts.match_opts(false))
             }
             ParamOp::Substring { offset, length } => {
                 let v = self.require(&p.name, val.clone())?;
@@ -370,7 +383,7 @@ impl Shell {
                 let v = self.require(&p.name, val.clone())?;
                 let pat = self.expand_pattern(pattern)?;
                 let w = self.expand_string(with)?;
-                crate::bash::replace(&v, &pat, &w, *mode)
+                crate::bash::replace(&v, &pat, &w, *mode, self.opts.match_opts(false))
             }
             ParamOp::Case { upper, all } => {
                 let v = self.require(&p.name, val.clone())?;
@@ -635,22 +648,22 @@ fn boundaries(s: &str) -> Vec<usize> {
     b
 }
 
-fn trim_prefix(v: &str, pat: &str, longest: bool) -> String {
+fn trim_prefix(v: &str, pat: &str, longest: bool, mo: pattern::MatchOpts) -> String {
     let b = boundaries(v);
     let order: Box<dyn Iterator<Item = &usize>> = if longest { Box::new(b.iter().rev()) } else { Box::new(b.iter()) };
     for &i in order {
-        if pattern::matches(pat, &v[..i]) {
+        if pattern::matches_with(pat, &v[..i], mo) {
             return v[i..].to_string();
         }
     }
     v.to_string()
 }
 
-fn trim_suffix(v: &str, pat: &str, longest: bool) -> String {
+fn trim_suffix(v: &str, pat: &str, longest: bool, mo: pattern::MatchOpts) -> String {
     let b = boundaries(v);
     let order: Box<dyn Iterator<Item = &usize>> = if longest { Box::new(b.iter()) } else { Box::new(b.iter().rev()) };
     for &i in order {
-        if pattern::matches(pat, &v[i..]) {
+        if pattern::matches_with(pat, &v[i..], mo) {
             return v[..i].to_string();
         }
     }

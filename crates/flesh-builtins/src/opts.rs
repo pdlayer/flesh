@@ -132,3 +132,108 @@ pub fn unalias(sh: &mut Shell, args: &[String]) -> i32 {
     }
     st
 }
+
+
+/// `shopt [-pqsu] [-o] [name...]`, as in bash: lists, queries, sets (-s)
+/// or unsets (-u) shell options. With -o the names are `set -o` ones.
+pub fn shopt(sh: &mut Shell, args: &[String]) -> i32 {
+    let (mut print, mut quiet, mut set, mut unset, mut seto) = (false, false, false, false, false);
+    let mut i = 1;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        for c in a[1..].chars() {
+            match c {
+                'p' => print = true,
+                'q' => quiet = true,
+                's' => set = true,
+                'u' => unset = true,
+                'o' => seto = true,
+                _ => return usage(sh, "shopt", &format!("-{}: invalid option\nshopt: usage: shopt [-pqsu] [-o] [optname ...]", c)),
+            }
+        }
+        i += 1;
+    }
+    if set && unset {
+        return usage(sh, "shopt", "cannot set and unset shell options simultaneously");
+    }
+    let names: Vec<String> = args[i..].to_vec();
+    let get = |sh: &Shell, n: &str| if seto { sh.opts.get(n) } else { sh.opts.shopt_get(n) };
+    let all: Vec<String> = if seto {
+        flesh_exec::OPTION_NAMES.iter().map(|(n, _)| n.to_string()).collect()
+    } else {
+        let mut v: Vec<String> = flesh_exec::SHOPT_NAMES
+            .iter()
+            .map(|n| n.to_string())
+            .chain(flesh_exec::SHOPT_COMPAT.iter().map(|(n, _)| n.to_string()))
+            .collect();
+        v.sort();
+        v
+    };
+    let line = |n: &str, on: bool, as_cmd: bool| {
+        if as_cmd {
+            if seto {
+                format!("set {}o {}\n", if on { '-' } else { '+' }, n)
+            } else {
+                format!("shopt {} {}\n", if on { "-s" } else { "-u" }, n)
+            }
+        } else {
+            format!("{:<15}\t{}\n", n, if on { "on" } else { "off" })
+        }
+    };
+
+    if (set || unset) && !names.is_empty() {
+        let mut st = 0;
+        for n in &names {
+            let ok = if seto {
+                sh.opts.get(n).is_some() && sh.opts.set(n, set)
+            } else {
+                sh.opts.shopt_set(n, set)
+            };
+            if !ok {
+                sh.error(&format!("shopt: {}: invalid shell option name", n));
+                st = 1;
+            }
+        }
+        return st;
+    }
+
+    let mut out = String::new();
+    let mut st = 0;
+    if names.is_empty() {
+        for n in &all {
+            let on = get(sh, n).unwrap_or(false);
+            // -s and -u alone list the options that are on or off.
+            if (set && !on) || (unset && on) {
+                continue;
+            }
+            out.push_str(&line(n, on, print));
+        }
+    } else {
+        for n in &names {
+            match get(sh, n) {
+                Some(on) => {
+                    if !on {
+                        st = 1;
+                    }
+                    out.push_str(&line(n, on, print));
+                }
+                None => {
+                    if !quiet {
+                        sh.error(&format!("shopt: {}: invalid shell option name", n));
+                    }
+                    st = 1;
+                }
+            }
+        }
+    }
+    if !quiet {
+        sh.out(&out);
+    }
+    st
+}

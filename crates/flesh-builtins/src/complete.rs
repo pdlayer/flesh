@@ -215,7 +215,8 @@ pub fn generate(sh: &Shell, spec: &CompSpec, word: &str, ctx: Option<&Context>) 
             None => (false, filter.as_str()),
         };
         let pat = pat.replace('&', word);
-        out.retain(|c| pattern::matches(&pat, c) == invert);
+        let mo = sh.opts.match_opts(false);
+        out.retain(|c| pattern::matches_with(&pat, c, mo) == invert);
     }
     if spec.options.iter().any(|o| o == "plusdirs") {
         out.extend(paths(sh, word, true));

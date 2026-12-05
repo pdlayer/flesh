@@ -32,3 +32,154 @@ pub fn history(sh: &mut Shell, args: &[String]) -> i32 {
     sh.out(&out);
     0
 }
+
+
+/// Finds a history entry for `fc`: a positive number counts from the
+/// first command, a negative one back from the last, anything else is
+/// the most recent command starting with that text.
+fn fc_find(cmds: &[String], spec: &str) -> Option<usize> {
+    if cmds.is_empty() {
+        return None;
+    }
+    let last = cmds.len() - 1;
+    match spec.parse::<i64>() {
+        Ok(0) => Some(last),
+        Ok(n) if n > 0 => Some((n as usize - 1).min(last)),
+        Ok(n) => Some(cmds.len().saturating_sub(n.unsigned_abs() as usize)),
+        Err(_) => cmds.iter().rposition(|c| c.starts_with(spec)),
+    }
+}
+
+/// `fc -l [-nr] [first [last]]` lists commands, `fc -s [old=new] [first]`
+/// runs one again, and `fc [-e editor] [-r] [first [last]]` opens commands
+/// in an editor ($FCEDIT, $EDITOR, vi) and runs what the editor saved.
+pub fn fc(sh: &mut Shell, args: &[String]) -> i32 {
+    let (mut list, mut numbers, mut reverse, mut again) = (false, true, false, false);
+    let mut editor: Option<String> = None;
+    let mut i = 1;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        // `-5` is a history position, not an option.
+        if !a.starts_with('-') || a.len() == 1 || a[1..].parse::<i64>().is_ok() {
+            break;
+        }
+        let flags: Vec<char> = a[1..].chars().collect();
+        for (k, c) in flags.iter().enumerate() {
+            match c {
+                'l' => list = true,
+                'n' => numbers = false,
+                'r' => reverse = true,
+                's' => again = true,
+                'e' => {
+                    let rest: String = flags[k + 1..].iter().collect();
+                    if !rest.is_empty() {
+                        editor = Some(rest);
+                    } else {
+                        i += 1;
+                        match args.get(i) {
+                            Some(e) => editor = Some(e.clone()),
+                            None => return usage(sh, "fc", "-e: option requires an argument"),
+                        }
+                    }
+                    break;
+                }
+                _ => return usage(sh, "fc", &format!("-{}: invalid option\nfc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]", c)),
+            }
+        }
+        i += 1;
+    }
+    if editor.as_deref() == Some("-") {
+        again = true;
+    }
+    let Some(h) = sh.history.as_mut() else {
+        return usage(sh, "fc", "no history in a non-interactive shell");
+    };
+    h.sync();
+    let cmds: Vec<String> = h.commands().to_vec();
+    let rest = &args[i..];
+
+    if again {
+        let subs: Vec<(&str, &str)> = rest.iter().take_while(|a| a.contains('=')).filter_map(|a| a.split_once('=')).collect();
+        let spec = rest.get(subs.len()).map(String::as_str).unwrap_or("-1");
+        let Some(idx) = fc_find(&cmds, spec) else {
+            sh.error("fc: no command found");
+            return 1;
+        };
+        let mut cmd = cmds[idx].clone();
+        for (old, new) in subs {
+            if !old.is_empty() {
+                cmd = cmd.replace(old, new);
+            }
+        }
+        sh.out(&format!("{}\n", cmd));
+        return sh.run_source(&cmd);
+    }
+
+    let default_first = if list { "-16" } else { "-1" };
+    let first_spec = rest.first().map(String::as_str).unwrap_or(default_first);
+    let Some(first) = fc_find(&cmds, first_spec) else {
+        sh.error("fc: history specification out of range");
+        return 1;
+    };
+    let last = match rest.get(1) {
+        Some(spec) => match fc_find(&cmds, spec) {
+            Some(n) => n,
+            None => {
+                sh.error("fc: history specification out of range");
+                return 1;
+            }
+        },
+        None if list => cmds.len() - 1,
+        None => first,
+    };
+    let mut range: Vec<usize> = if first <= last { (first..=last).collect() } else { (last..=first).rev().collect() };
+    if reverse {
+        range.reverse();
+    }
+
+    if list {
+        let mut out = String::new();
+        for n in range {
+            let text = cmds[n].replace('\n', "\n\t ");
+            if numbers {
+                out.push_str(&format!("{}\t {}\n", n + 1, text));
+            } else {
+                out.push_str(&format!("\t {}\n", text));
+            }
+        }
+        sh.out(&out);
+        return 0;
+    }
+
+    let editor = editor
+        .or_else(|| sh.get_var("FCEDIT").filter(|v| !v.is_empty()))
+        .or_else(|| sh.get_var("EDITOR").filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let path = std::env::temp_dir().join(format!("flesh-fc-{}-{}", std::process::id(), cmds.len()));
+    let text: String = range.iter().map(|&n| format!("{}\n", cmds[n])).collect();
+    if let Err(e) = std::fs::write(&path, text) {
+        sh.error(&format!("fc: {}: {}", path.display(), e));
+        return 1;
+    }
+    let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let st = sh.run_source(&format!("{} {}", editor, quoted));
+    let edited = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    if st != 0 {
+        return st;
+    }
+    match edited {
+        Ok(src) if !src.trim().is_empty() => {
+            sh.out(&src);
+            sh.run_source(&src)
+        }
+        Ok(_) => 0,
+        Err(e) => {
+            sh.error(&format!("fc: {}: {}", path.display(), e));
+            1
+        }
+    }
+}

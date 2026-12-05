@@ -78,7 +78,7 @@ The POSIX shell language:
 
 Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
 `color` `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts`
-`history` `jobs` `kill` `prompt` `complete` `compgen`, and with bash
+`fc` `history` `jobs` `kill` `prompt` `complete` `compgen` `shopt`, and with bash
 features on `local` `declare` `typeset` `source`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
@@ -147,6 +147,12 @@ their next prompt.
 - Start a command with a space to keep it out of history, for example
   when it contains a password.
 - `history` lists saved commands, `history 20` the last twenty.
+- `fc` works as in bash and POSIX: `fc -l` lists the last sixteen
+  commands (`fc -l -5`, `fc -l 10 20`, `fc -l git`; `-n` without
+  numbers, `-r` newest first), `fc -s` runs the previous command again,
+  `fc -s old=new git` the last `git` command with `old` replaced, and
+  plain `fc` opens the previous command (or a range) in `$FCEDIT`,
+  `$EDITOR` or `vi` and runs what you save.
 
 History lives in `~/.local/share/flesh/history` (or under
 `$XDG_DATA_HOME`), readable only by you. It also records where and when
@@ -349,6 +355,33 @@ your interactive shell.
 | `procsubst` | `<(cmd)` and `>(cmd)` |
 | `arithfor` | `for ((i = 0; i < n; i++))` and `(( expression ))` |
 
+### shopt
+
+`shopt` sets the bash options that change how patterns work. It is
+always available, independent of `set -o bash`:
+
+```sh
+shopt -s extglob nullglob    # turn on
+shopt -u nullglob            # turn off
+shopt -q extglob             # test: status 0 when on
+shopt -p                     # print the settings as shopt commands
+```
+
+| Option | Effect |
+|---|---|
+| `extglob` | `?(a\|b)` zero or one, `*(..)` any number, `+(..)` one or more, `@(..)` exactly one, `!(..)` anything else; in wildcards, `case`, `[[ == ]]` and `${v#pat}`-style expansions |
+| `nullglob` | a wildcard that matches nothing disappears instead of staying as written |
+| `failglob` | a wildcard that matches nothing is an error and the command line is not run |
+| `dotglob` | wildcards also match names starting with a dot |
+| `nocaseglob` | wildcards ignore case |
+| `nocasematch` | `case` and `[[ == ]]` ignore case |
+| `globstar` | `**` matches files and directories at any depth: `**/*.rs`, `src/**` |
+
+Other bash option names (`checkwinsize`, `histappend`, `progcomp` and
+the like) are accepted and remembered so bash startup files and
+completion scripts run, but they change nothing. `shopt -o` works on
+`set -o` options.
+
 Arithmetic understands `++`, `--`, `**`, `,`, `base#number` and array
 elements in every mode, since none of them changes a valid POSIX
 expression.
@@ -367,13 +400,9 @@ These are planned and missing today, so scripts that use them will not
 work yet:
 
 - loading the bash-completion collection automatically (with
-  `set -o bash` its scripts can be sourced by hand, but most of them
-  rely on bash builtins flesh does not have yet, such as `compopt`,
-  `shopt` and extended globs)
-- `fc`
+  `set -o bash` its scripts can be sourced by hand, but some of them
+  still rely on `compopt`, which flesh does not have yet)
 - loading bash-completion's per-command scripts automatically
-- vi editing mode
-- the segment prompt (`prompt left ...`) and `~/.fleshrc`
 - character sets other than UTF-8 and plain ASCII
 
 ## Configuration

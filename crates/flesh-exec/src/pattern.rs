@@ -4,16 +4,40 @@
 //! character: the expander escapes everything that was quoted in the
 //! source, so quoted `*` never acts as a wildcard.
 
+/// Options that change how patterns match.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatchOpts {
+    /// `?(..)`, `*(..)`, `+(..)`, `@(..)` and `!(..)` (shopt -s extglob).
+    pub extglob: bool,
+    /// Letters match regardless of case (nocaseglob, nocasematch).
+    pub nocase: bool,
+}
+
+/// Options for pathname expansion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GlobOpts {
+    pub matching: MatchOpts,
+    /// Wildcards also match names starting with a dot.
+    pub dotglob: bool,
+    /// `**` as a whole component matches any number of directories.
+    pub globstar: bool,
+}
+
 pub fn has_wildcards(pat: &str) -> bool {
-    let mut it = pat.chars();
-    while let Some(c) = it.next() {
-        match c {
-            '\\' => {
-                it.next();
-            }
+    has_wildcards_with(pat, false)
+}
+
+pub fn has_wildcards_with(pat: &str, extglob: bool) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '\\' => i += 1,
             '*' | '?' | '[' => return true,
+            '+' | '@' | '!' if extglob && p.get(i + 1) == Some(&'(') => return true,
             _ => {}
         }
+        i += 1;
     }
     false
 }
@@ -36,9 +60,181 @@ pub fn unescape(pat: &str) -> String {
 }
 
 pub fn matches(pat: &str, s: &str) -> bool {
+    matches_with(pat, s, MatchOpts::default())
+}
+
+pub fn matches_with(pat: &str, s: &str, opts: MatchOpts) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let s: Vec<char> = s.chars().collect();
-    match_from(&p, &s)
+    if opts.nocase || (opts.extglob && has_ext_group(&p)) {
+        let mut steps = STEP_LIMIT;
+        ext_match(&p, &s, opts, &mut steps)
+    } else {
+        match_from(&p, &s)
+    }
+}
+
+/// Upper bound on matcher steps, so a pathological pattern such as
+/// `*(*(*(a)))` against a long string fails instead of hanging the shell.
+const STEP_LIMIT: u64 = 10_000_000;
+
+fn has_ext_group(p: &[char]) -> bool {
+    let mut i = 0;
+    while i < p.len() {
+        if p[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if matches!(p[i], '?' | '*' | '+' | '@' | '!') && p.get(i + 1) == Some(&'(') && group_end(p, i + 1).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// With `p[open] == '('`, the index of the matching `)` and the
+/// alternatives between them, split at top-level `|`.
+fn group_end(p: &[char], open: usize) -> Option<(usize, Vec<(usize, usize)>)> {
+    let mut depth = 0usize;
+    let mut alts = Vec::new();
+    let mut start = open + 1;
+    let mut i = open + 1;
+    while i < p.len() {
+        match p[i] {
+            '\\' => i += 1,
+            '[' => {
+                // A bracket expression may contain `)` or `|` literally.
+                if let Some(end) = bracket_end(p, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            '(' => depth += 1,
+            '|' if depth == 0 => {
+                alts.push((start, i));
+                start = i + 1;
+            }
+            ')' if depth == 0 => {
+                alts.push((start, i));
+                return Some((i, alts));
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Index just past a terminated bracket expression starting at `p[start]`.
+fn bracket_end(p: &[char], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if matches!(p.get(i), Some('!') | Some('^')) {
+        i += 1;
+    }
+    if p.get(i) == Some(&']') {
+        i += 1;
+    }
+    while i < p.len() {
+        match p[i] {
+            '\\' => i += 1,
+            '[' if p.get(i + 1) == Some(&':') => {
+                let rest: String = p[i + 2..].iter().collect();
+                if let Some(end) = rest.find(":]") {
+                    i += 2 + rest[..end].chars().count() + 2;
+                    continue;
+                }
+            }
+            ']' => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn same_char(a: char, b: char, nocase: bool) -> bool {
+    a == b || (nocase && a.to_lowercase().eq(b.to_lowercase()))
+}
+
+/// Backtracking matcher for extended patterns and case-insensitive
+/// matching. `p` must match the whole of `s`.
+fn ext_match(p: &[char], s: &[char], o: MatchOpts, steps: &mut u64) -> bool {
+    if *steps == 0 {
+        return false;
+    }
+    *steps -= 1;
+    let Some(&c) = p.first() else { return s.is_empty() };
+    if o.extglob && matches!(c, '?' | '*' | '+' | '@' | '!') && p.get(1) == Some(&'(') {
+        if let Some((close, alts)) = group_end(p, 1) {
+            let rest = &p[close + 1..];
+            let alt_matches = |t: &[char], steps: &mut u64| alts.iter().any(|&(a, b)| ext_match(&p[a..b], t, o, steps));
+            return match c {
+                '@' => (0..=s.len()).any(|k| alt_matches(&s[..k], steps) && ext_match(rest, &s[k..], o, steps)),
+                '?' => {
+                    ext_match(rest, s, o, steps)
+                        || (0..=s.len()).any(|k| alt_matches(&s[..k], steps) && ext_match(rest, &s[k..], o, steps))
+                }
+                '!' => (0..=s.len()).any(|k| !alt_matches(&s[..k], steps) && ext_match(rest, &s[k..], o, steps)),
+                _ => {
+                    // `*` and `+`: one or more non-empty repetitions, then the rest.
+                    fn reps(
+                        s: &[char],
+                        rest: &[char],
+                        o: MatchOpts,
+                        steps: &mut u64,
+                        alt: &dyn Fn(&[char], &mut u64) -> bool,
+                    ) -> bool {
+                        if ext_match(rest, s, o, steps) {
+                            return true;
+                        }
+                        (1..=s.len()).any(|k| alt(&s[..k], steps) && reps(&s[k..], rest, o, steps, alt))
+                    }
+                    if c == '*' {
+                        reps(s, rest, o, steps, &alt_matches)
+                    } else {
+                        (0..=s.len()).any(|k| alt_matches(&s[..k], steps) && reps(&s[k..], rest, o, steps, &alt_matches))
+                    }
+                }
+            };
+        }
+    }
+    match c {
+        '*' => {
+            // Consecutive stars act as one.
+            let mut i = 1;
+            while p.get(i) == Some(&'*') && !(o.extglob && p.get(i + 1) == Some(&'(')) {
+                i += 1;
+            }
+            (0..=s.len()).any(|k| ext_match(&p[i..], &s[k..], o, steps))
+        }
+        '?' => !s.is_empty() && ext_match(&p[1..], &s[1..], o, steps),
+        '[' => {
+            let Some(&first) = s.first() else { return false };
+            match match_bracket_nocase(p, 0, first, o.nocase) {
+                Some((ok, next)) => ok && ext_match(&p[next..], &s[1..], o, steps),
+                None => first == '[' && ext_match(&p[1..], &s[1..], o, steps),
+            }
+        }
+        '\\' if p.len() > 1 => !s.is_empty() && same_char(p[1], s[0], o.nocase) && ext_match(&p[2..], &s[1..], o, steps),
+        _ => !s.is_empty() && same_char(c, s[0], o.nocase) && ext_match(&p[1..], &s[1..], o, steps),
+    }
+}
+
+fn match_bracket_nocase(p: &[char], start: usize, c: char, nocase: bool) -> Option<(bool, usize)> {
+    let r = match_bracket(p, start, c)?;
+    if r.0 || !nocase {
+        return Some(r);
+    }
+    for alt in c.to_lowercase().chain(c.to_uppercase()) {
+        if alt != c {
+            if let Some((true, next)) = match_bracket(p, start, alt) {
+                return Some((true, next));
+            }
+        }
+    }
+    Some(r)
 }
 
 fn match_from(p: &[char], s: &[char]) -> bool {
@@ -174,14 +370,69 @@ fn class_matches(class: &str, c: char) -> bool {
 /// Pathname expansion. Returns the sorted matches; empty when nothing
 /// matched, in which case the caller keeps the word as written.
 pub fn glob(pat: &str) -> Vec<String> {
+    glob_with(pat, GlobOpts::default())
+}
+
+/// Every entry below `dir` (which ends in `/` or is empty for the current
+/// directory), depth first in name order; directories only when
+/// `dirs_only`. Symbolic links to directories are not followed, as in bash.
+fn walk(dir: &str, dotglob: bool, dirs_only: bool, out: &mut Vec<String>) {
+    let path = if dir.is_empty() { "." } else { dir };
+    let Ok(rd) = std::fs::read_dir(path) else { return };
+    let mut names: Vec<(String, bool)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
+        .filter(|(n, _)| dotglob || !n.starts_with('.'))
+        .collect();
+    names.sort();
+    for (n, is_dir) in names {
+        let full = format!("{}{}", dir, n);
+        if is_dir {
+            out.push(format!("{}/", full));
+            walk(&format!("{}/", full), dotglob, dirs_only, out);
+        } else if !dirs_only {
+            out.push(full);
+        }
+    }
+}
+
+pub fn glob_with(pat: &str, opts: GlobOpts) -> Vec<String> {
+    let extglob = opts.matching.extglob;
+    let dirs_wanted = pat.ends_with('/');
+    // Entries that keep their trailing slash: the directory `d/**` starts in.
+    let mut keep_slash: Vec<String> = Vec::new();
     let absolute = pat.starts_with('/');
     let comps: Vec<&str> = pat.split('/').filter(|c| !c.is_empty()).collect();
     let mut results = vec![if absolute { "/".to_string() } else { String::new() }];
     for (idx, comp) in comps.iter().enumerate() {
         let last = idx == comps.len() - 1;
         let mut next = Vec::new();
+        if opts.globstar && *comp == "**" {
+            for base in &results {
+                let mut found = Vec::new();
+                walk(base, opts.dotglob, !last || dirs_wanted, &mut found);
+                if last {
+                    // `**` last: the directory itself and everything below.
+                    if !base.is_empty() && !dirs_wanted {
+                        keep_slash.push(base.clone());
+                        next.push(base.clone());
+                    }
+                    next.extend(found);
+                } else {
+                    // `a/**/b`: zero or more directories in between.
+                    next.push(base.clone());
+                    next.extend(found);
+                }
+            }
+            next.dedup();
+            results = next;
+            if results.is_empty() {
+                return results;
+            }
+            continue;
+        }
         for base in &results {
-            if !has_wildcards(comp) {
+            if !has_wildcards_with(comp, extglob) {
                 let path = format!("{}{}", base, unescape(comp));
                 if last {
                     if std::fs::symlink_metadata(&path).is_ok() {
@@ -199,13 +450,13 @@ pub fn glob(pat: &str) -> Vec<String> {
             let mut names: Vec<String> = rd
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| want_hidden || !n.starts_with('.'))
-                .filter(|n| matches(comp, n))
+                .filter(|n| want_hidden || (opts.dotglob && n != "." && n != "..") || !n.starts_with('.'))
+                .filter(|n| matches_with(comp, n, opts.matching))
                 .collect();
             names.sort();
             for n in names {
                 let path = format!("{}{}", base, n);
-                if last {
+                if last && !dirs_wanted {
                     next.push(path);
                 } else if std::path::Path::new(&path).is_dir() {
                     next.push(format!("{}/", path));
@@ -221,7 +472,7 @@ pub fn glob(pat: &str) -> Vec<String> {
         // Keep the trailing slash the user typed.
     } else {
         for r in results.iter_mut() {
-            if r.len() > 1 && r.ends_with('/') {
+            if r.len() > 1 && r.ends_with('/') && !keep_slash.contains(r) {
                 r.pop();
             }
         }

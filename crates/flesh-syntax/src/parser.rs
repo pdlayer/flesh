@@ -66,6 +66,8 @@ pub struct Features {
     pub subst: bool,
     pub procsubst: bool,
     pub arithfor: bool,
+    /// Words may contain `?(..)`, `*(..)`, `+(..)`, `@(..)` and `!(..)`.
+    pub extglob: bool,
 }
 
 /// What a piece of source text is, as far as highlighting cares.
@@ -1141,6 +1143,9 @@ impl Parser {
         let start = self.pos;
         let mut parts = Vec::new();
         let mut lit = String::new();
+        // Depth inside an extended glob group, where blanks, `|`, `(` and
+        // `)` belong to the word.
+        let mut xdepth = 0usize;
         fn flush(lit: &mut String, parts: &mut Vec<WordPart>) {
             if !lit.is_empty() {
                 parts.push(WordPart::Literal(std::mem::take(lit)));
@@ -1158,7 +1163,29 @@ impl Parser {
                 parts.push(WordPart::ProcSubst { output: c == '>', prog });
                 continue;
             }
-            if stop(c) {
+            if self.features.extglob && matches!(c, '?' | '*' | '+' | '@' | '!') && self.peek_at(1) == Some('(') {
+                lit.push(c);
+                lit.push('(');
+                self.pos += 2;
+                xdepth += 1;
+                continue;
+            }
+            if xdepth > 0 {
+                match c {
+                    '(' | ')' | '|' | ' ' | '\t' | '<' | '>' | ';' | '&' => {
+                        if c == '(' {
+                            xdepth += 1;
+                        } else if c == ')' {
+                            xdepth -= 1;
+                        }
+                        lit.push(c);
+                        self.pos += 1;
+                        continue;
+                    }
+                    '\n' => return self.err("unterminated extended pattern"),
+                    _ => {}
+                }
+            } else if stop(c) {
                 break;
             }
             match c {
@@ -1217,6 +1244,9 @@ impl Parser {
                     self.pos += 1;
                 }
             }
+        }
+        if xdepth > 0 {
+            return self.err("unterminated extended pattern");
         }
         flush(&mut lit, &mut parts);
         if self.pos == start && !allow_empty {
