@@ -811,6 +811,10 @@ impl Shell {
                 self.error(&format!("{}: not found", name));
                 sys::exit(127);
             }
+            Some(libc::EACCES) if crate::bytes::to_path_buf(&path).is_dir() => {
+                self.error(&format!("{}: Is a directory", name));
+                sys::exit(126);
+            }
             _ => {
                 self.error(&format!("{}: {}", name, sys::strerror(&err)));
                 sys::exit(126);

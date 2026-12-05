@@ -15,6 +15,9 @@ const TEMPLATE: &str = r#"# ~/.fleshrc - read by every interactive flesh (not by
 # Right arrow or End takes it, Alt+F takes one word.
 # set -o suggest
 
+# Typing a directory path alone changes into it (`cd -- dir`).
+# set -o autocd
+
 # Colours: command error keyword operator redirect string variable
 # substitution comment path argument assignment suggest.
 # Styles: red, brightred, #rrggbb, 0-255, bg=blue, bold, underline...

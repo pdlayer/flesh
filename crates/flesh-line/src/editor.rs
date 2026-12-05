@@ -203,7 +203,7 @@ impl Editor {
             Some(k) => k,
             None => return None,
         };
-        let key = match self.handle_menu(st, key) {
+        let key = match self.handle_menu(st, key, req) {
             Some(k) => k,
             None => return None,
         };
@@ -687,7 +687,7 @@ impl Editor {
         None
     }
 
-    fn handle_menu(&mut self, st: &mut State, key: Key) -> Option<Key> {
+    fn handle_menu(&mut self, st: &mut State, key: Key, req: &Request) -> Option<Key> {
         let Some(menu) = st.menu.as_mut() else { return Some(key) };
         let len = menu.items.len();
         if len == 0 {
@@ -730,6 +730,13 @@ impl Editor {
                     menu.selected = (menu.selected + len - 1) % len;
                 }
                 apply_menu_selection(st);
+                None
+            }
+            Key::Char('/') if menu.items.get(menu.selected).is_some_and(|i| i.suffix == "/" || i.insert.ends_with('/')) => {
+                // Pressing `/` on a highlighted directory descends straight into
+                // completing its contents instead of inserting a duplicate `//`.
+                st.menu = None;
+                self.tab(st, req);
                 None
             }
             Key::Enter => {
@@ -1393,14 +1400,30 @@ mod tests {
         apply_menu_selection(&mut st);
         assert_eq!(st.buf.iter().collect::<String>(), "git add ");
 
-        assert!(ed.handle_menu(&mut st, Key::Tab).is_none());
+        let theme = Theme::default();
+        let req = Request {
+            prompt: "$ ",
+            continuation: "> ",
+            is_complete: &|_| true,
+            highlight: None,
+            theme: &theme,
+            history: &[],
+            suggest: None,
+            right_prompt: "",
+            transient: None,
+            wake_fd: -1,
+            refresh: None,
+            complete: None,
+            vi: false,
+        };
+        assert!(ed.handle_menu(&mut st, Key::Tab, &req).is_none());
         assert_eq!(st.buf.iter().collect::<String>(), "git branch ");
 
-        assert!(ed.handle_menu(&mut st, Key::BackTab).is_none());
+        assert!(ed.handle_menu(&mut st, Key::BackTab, &req).is_none());
         assert_eq!(st.buf.iter().collect::<String>(), "git add ");
 
         // Esc cancels and restores original buffer.
-        assert!(ed.handle_menu(&mut st, Key::Esc).is_none());
+        assert!(ed.handle_menu(&mut st, Key::Esc, &req).is_none());
         assert!(st.menu.is_none());
         assert_eq!(st.buf.iter().collect::<String>(), "git ");
     }
