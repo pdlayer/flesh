@@ -18,24 +18,7 @@ pub fn test(sh: &mut Shell, args: &[String]) -> i32 {
 
 fn run(sh: &Shell, args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // POSIX fixes the meaning of up to four arguments by count, which
-    // keeps `[ "$x" = -n ]` and friends working whatever $x contains.
-    let r = match args.len() {
-        0 => Ok(false),
-        1 => Ok(!args[0].is_empty()),
-        2 if args[0] == "!" => Ok(args[1].is_empty()),
-        2 => unary(args[0], args[1]),
-        3 if is_binary(args[1]) => binary(args[0], args[1], args[2]),
-        3 if args[0] == "!" => run_bool(&args[1..]).map(|v| !v),
-        3 if args[0] == "(" && args[2] == ")" => Ok(!args[1].is_empty()),
-        4 if args[0] == "!" => run_bool(&args[1..]).map(|v| !v),
-        4 if args[0] == "(" && args[3] == ")" => run_bool(&args[1..3]),
-        _ => {
-            let mut p = Expr { args: &args, pos: 0 };
-            p.or().and_then(|v| if p.pos == args.len() { Ok(v) } else { Err(format!("{}: unexpected argument", args[p.pos])) })
-        }
-    };
-    match r {
+    match eval(&args) {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(e) => {
@@ -45,13 +28,23 @@ fn run(sh: &Shell, args: &[String]) -> i32 {
     }
 }
 
-fn run_bool(args: &[&str]) -> Result<bool, String> {
-    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let sh = Shell::new();
-    match run(&sh, &owned) {
-        0 => Ok(true),
-        1 => Ok(false),
-        _ => Err("syntax error".into()),
+fn eval(args: &[&str]) -> Result<bool, String> {
+    // POSIX fixes the meaning of up to four arguments by count, which
+    // keeps `[ "$x" = -n ]` and friends working whatever $x contains.
+    match args.len() {
+        0 => Ok(false),
+        1 => Ok(!args[0].is_empty()),
+        2 if args[0] == "!" => Ok(args[1].is_empty()),
+        2 => unary(args[0], args[1]),
+        3 if is_binary(args[1]) => binary(args[0], args[1], args[2]),
+        3 if args[0] == "!" => eval(&args[1..]).map(|v| !v),
+        3 if args[0] == "(" && args[2] == ")" => Ok(!args[1].is_empty()),
+        4 if args[0] == "!" => eval(&args[1..]).map(|v| !v),
+        4 if args[0] == "(" && args[3] == ")" => eval(&args[1..3]),
+        _ => {
+            let mut p = Expr { args, pos: 0 };
+            p.or().and_then(|v| if p.pos == args.len() { Ok(v) } else { Err(format!("{}: unexpected argument", args[p.pos])) })
+        }
     }
 }
 

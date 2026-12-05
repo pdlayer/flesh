@@ -84,16 +84,17 @@ pub fn eval(sh: &mut Shell, args: &[String]) -> i32 {
     // bash accepts `--` before the text, as with any builtin.
     let start = if args.get(1).map(String::as_str) == Some("--") { 2 } else { 1 };
     let src = args[start..].join(" ");
-    sh.status = 0;
     sh.run_source(&src)
 }
 
 pub fn dot(sh: &mut Shell, args: &[String]) -> i32 {
-    let Some(name) = args.get(1) else {
-        return usage(sh, ".", "filename argument required");
+    let cmd = args[0].as_str();
+    let start = if args.get(1).map(String::as_str) == Some("--") { 2 } else { 1 };
+    let Some(name) = args.get(start) else {
+        return usage(sh, cmd, "filename argument required");
     };
-    // POSIX searches PATH for names without a slash, not the current
-    // directory: `. script` must not silently pick up a local file.
+    // POSIX `.` searches PATH for names without a slash (not cwd).
+    // bash `source` searches PATH first and falls back to cwd.
     let path = if name.contains('/') {
         Some(name.clone())
     } else {
@@ -101,21 +102,28 @@ pub fn dot(sh: &mut Shell, args: &[String]) -> i32 {
         p.split(':')
             .map(|d| format!("{}/{}", if d.is_empty() { "." } else { d }, name))
             .find(|f| std::path::Path::new(f).is_file())
+            .or_else(|| {
+                if cmd == "source" && std::path::Path::new(name).is_file() {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            })
     };
     let Some(path) = path else {
-        sh.error(&format!(".: {}: not found", name));
+        sh.error(&format!("{}: {}: not found", cmd, name));
         return 1;
     };
     let src = match std::fs::read(flesh_exec::bytes::to_path_buf(&path)) {
         Ok(b) => flesh_exec::bytes::decode(&b),
         Err(e) => {
-            sh.error(&format!(".: {}: {}", path, e.kind()));
+            sh.error(&format!("{}: {}: {}", cmd, path, e.kind()));
             return 1;
         }
     };
-    let saved = if args.len() > 2 { Some(std::mem::replace(&mut sh.positional, args[2..].to_vec())) } else { None };
+    let extra_start = start + 1;
+    let saved = if args.len() > extra_start { Some(std::mem::replace(&mut sh.positional, args[extra_start..].to_vec())) } else { None };
     sh.source_depth += 1;
-    sh.status = 0;
     // With arrays on, BASH_SOURCE[0] names the file being read, as in bash
     // (bash-completion finds its completions directory through it). Only
     // the innermost file is kept, not bash's whole call stack.
@@ -135,7 +143,9 @@ pub fn dot(sh: &mut Shell, args: &[String]) -> i32 {
                     let _ = sh.set_array("BASH_SOURCE", m.values().map(|x| (None, x.clone())).collect(), false);
                 }
                 _ => {
-                    let _ = sh.set_var("BASH_SOURCE", &v.value);
+                    if let Some(val) = &v.value {
+                        let _ = sh.set_var("BASH_SOURCE", val);
+                    }
                 }
             }
         }
@@ -151,8 +161,9 @@ pub fn dot(sh: &mut Shell, args: &[String]) -> i32 {
 }
 
 pub fn exec(sh: &mut Shell, args: &[String]) -> i32 {
-    if args.len() == 1 {
+    let rest = if args.get(1).map(String::as_str) == Some("--") { &args[2..] } else { &args[1..] };
+    if rest.is_empty() {
         return 0;
     }
-    sh.exec_external(&args[1..], &[], &[])
+    sh.exec_external(rest, &[], &[])
 }

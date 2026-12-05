@@ -165,8 +165,16 @@ impl P<'_> {
             }
             self.i += 1;
             if self.c.get(self.i) == Some(&'-') && self.c.get(self.i + 1).is_some_and(|&x| x != ']') {
-                items.push(Item::Range(c, self.c[self.i + 1]));
-                self.i += 2;
+                let hi = if self.c[self.i + 1] == LITERAL_MARK && self.i + 2 < self.c.len() {
+                    let h = self.c[self.i + 2];
+                    self.i += 3;
+                    h
+                } else {
+                    let h = self.c[self.i + 1];
+                    self.i += 2;
+                    h
+                };
+                items.push(Item::Range(c, hi));
             } else {
                 items.push(Item::One(c));
             }
@@ -210,6 +218,10 @@ impl Regex {
     /// there the longest match; groups come from the first way, in greedy
     /// order, of reaching that end. Returns the whole match and each group.
     pub fn captures(&self, text: &str) -> Option<Vec<Option<String>>> {
+        self.captures_nocase(text, false)
+    }
+
+    pub fn captures_nocase(&self, text: &str, nocase: bool) -> Option<Vec<Option<String>>> {
         let s: Vec<char> = text.chars().collect();
         for start in 0..=s.len() {
             let mut caps: Caps = vec![None; self.groups + 1];
@@ -218,7 +230,7 @@ impl Regex {
             // reaching the end of the text cannot be beaten, and a budget
             // keeps pathological patterns from running away.
             let mut budget: u32 = 100_000;
-            self.m(&self.root, &s, start, &mut caps, &mut |i, c: &mut Caps| {
+            self.m(&self.root, &s, start, nocase, &mut caps, &mut |i, c: &mut Caps| {
                 if best.as_ref().is_none_or(|(e, _)| i > *e) {
                     best = Some((i, c.clone()));
                 }
@@ -233,17 +245,15 @@ impl Regex {
         None
     }
 
-    fn m(&self, n: &Node, s: &[char], i: usize, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+    fn m(&self, n: &Node, s: &[char], i: usize, nocase: bool, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
         match n {
-            Node::Char(c) => s.get(i) == Some(c) && k(i + 1, caps),
-            Node::Any => i < s.len() && s[i] != '\n' && k(i + 1, caps),
+            Node::Char(c) => {
+                s.get(i).is_some_and(|&x| eq_char(*c, x, nocase)) && k(i + 1, caps)
+            }
+            Node::Any => i < s.len() && k(i + 1, caps),
             Node::Class(neg, items) => {
                 let Some(&c) = s.get(i) else { return false };
-                let hit = items.iter().any(|it| match it {
-                    Item::One(x) => *x == c,
-                    Item::Range(a, b) => *a <= c && c <= *b,
-                    Item::Named(n) => named(n, c),
-                });
+                let hit = items.iter().any(|it| class_item_matches(it, c, nocase));
                 hit != *neg && k(i + 1, caps)
             }
             Node::Start => i == 0 && k(i, caps),
@@ -251,7 +261,7 @@ impl Regex {
             Node::Group(inner, idx) => {
                 let idx = *idx;
                 let saved = caps[idx];
-                let ok = self.m(inner, s, i, caps, &mut |j, caps: &mut Caps| {
+                let ok = self.m(inner, s, i, nocase, caps, &mut |j, caps: &mut Caps| {
                     let before = caps[idx];
                     caps[idx] = Some((i, j));
                     if k(j, caps) {
@@ -265,31 +275,57 @@ impl Regex {
                 }
                 ok
             }
-            Node::Alt(alts) => alts.iter().any(|a| self.m(a, s, i, caps, k)),
-            Node::Concat(items) => self.seq(items, s, i, caps, k),
-            Node::Repeat(inner, min, max) => self.rep(inner, *min, *max, 0, s, i, caps, k),
+            Node::Alt(alts) => alts.iter().any(|a| self.m(a, s, i, nocase, caps, k)),
+            Node::Concat(items) => self.seq(items, s, i, nocase, caps, k),
+            Node::Repeat(inner, min, max) => self.rep(inner, *min, *max, 0, s, i, nocase, caps, k),
         }
     }
 
-    fn seq(&self, items: &[Node], s: &[char], i: usize, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+    fn seq(&self, items: &[Node], s: &[char], i: usize, nocase: bool, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
         match items.split_first() {
             None => k(i, caps),
-            Some((first, rest)) => self.m(first, s, i, caps, &mut |j, caps: &mut Caps| self.seq(rest, s, j, caps, k)),
+            Some((first, rest)) => self.m(first, s, i, nocase, caps, &mut |j, caps: &mut Caps| self.seq(rest, s, j, nocase, caps, k)),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rep(&self, n: &Node, min: usize, max: Option<usize>, count: usize, s: &[char], i: usize, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
+    fn rep(&self, n: &Node, min: usize, max: Option<usize>, count: usize, s: &[char], i: usize, nocase: bool, caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool) -> bool {
         // Greedy: try one more repetition first. An iteration that consumes
-        // nothing ends the loop, or `(a*)*` would never finish.
+        // nothing ends the loop once `min` is satisfied, so `(a*)*` terminates
+        // while `(a*){2}` still matches `""`.
         if max.is_none_or(|m| count < m) {
-            let more = self.m(n, s, i, caps, &mut |j, caps: &mut Caps| j > i && self.rep(n, min, max, count + 1, s, j, caps, k));
+            let more = self.m(n, s, i, nocase, caps, &mut |j, caps: &mut Caps| {
+                (j > i || count < min) && self.rep(n, min, max, count + 1, s, j, nocase, caps, k)
+            });
             if more {
                 return true;
             }
         }
         count >= min && k(i, caps)
     }
+}
+
+fn eq_char(a: char, b: char, nocase: bool) -> bool {
+    a == b || (nocase && a.to_lowercase().eq(b.to_lowercase()))
+}
+
+fn class_item_matches(it: &Item, c: char, nocase: bool) -> bool {
+    let check = |x: char| match it {
+        Item::One(a) => *a == x,
+        Item::Range(a, b) => *a <= x && x <= *b,
+        Item::Named(n) => named(n, x),
+    };
+    if check(c) {
+        return true;
+    }
+    if nocase {
+        for alt in c.to_lowercase().chain(c.to_uppercase()) {
+            if alt != c && check(alt) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

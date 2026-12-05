@@ -60,7 +60,7 @@ impl Shell {
 
     pub(crate) fn expand_fields(&mut self, w: &Word) -> Result<Vec<String>> {
         let mut buf = Buf::default();
-        self.expand_parts(&w.parts, false, false, true, &mut buf)?;
+        self.expand_parts(&w.parts, false, false, true, false, &mut buf)?;
         let fields = self.split_fields(&buf.pieces);
         let mut out = Vec::new();
         for f in fields {
@@ -95,15 +95,25 @@ impl Shell {
     /// redirection targets, here-documents, `case` words.
     pub(crate) fn expand_string(&mut self, w: &Word) -> Result<String> {
         let mut buf = Buf::default();
-        self.expand_parts(&w.parts, false, false, true, &mut buf)?;
-        Ok(join_pieces(&buf.pieces))
+        self.expand_parts(&w.parts, false, false, true, false, &mut buf)?;
+        let sep = self.ifs_sep();
+        Ok(join_pieces(&buf.pieces, &sep))
+    }
+
+    /// Expansion for assignment values: like `expand_string`, except `~`
+    /// also expands after any unquoted `:` (`PATH=/bin:~/bin`).
+    pub(crate) fn expand_assignment_string(&mut self, w: &Word) -> Result<String> {
+        let mut buf = Buf::default();
+        self.expand_parts(&w.parts, false, false, true, true, &mut buf)?;
+        let sep = self.ifs_sep();
+        Ok(join_pieces(&buf.pieces, &sep))
     }
 
     /// Expansion into a pattern: quoted characters are escaped so they
     /// match literally.
     pub(crate) fn expand_pattern(&mut self, w: &Word) -> Result<String> {
         let mut buf = Buf::default();
-        self.expand_parts(&w.parts, false, false, false, &mut buf)?;
+        self.expand_parts(&w.parts, false, false, true, false, &mut buf)?;
         let chars: Vec<Ch> = buf
             .pieces
             .iter()
@@ -116,52 +126,102 @@ impl Shell {
         Ok(to_pattern(&chars))
     }
 
-    fn expand_parts(&mut self, parts: &[WordPart], quoted: bool, split_literals: bool, tilde: bool, buf: &mut Buf) -> Result<()> {
+    fn expand_tilde_prefix(&self, s: &str, is_last_part: bool, stop_at_colon: bool) -> Option<(String, usize)> {
+        if !s.starts_with('~') {
+            return None;
+        }
+        let end = s
+            .find(|c| c == '/' || (stop_at_colon && c == ':'))
+            .unwrap_or(s.len());
+        let user = &s[1..end];
+        // `~user` must be the whole prefix; `~$x` is not expanded.
+        let whole_prefix = end < s.len() || is_last_part;
+        if !whole_prefix {
+            return None;
+        }
+        let home = if user.is_empty() {
+            self.get_var("HOME")
+        } else if user == "+" {
+            self.get_var("PWD")
+        } else if user == "-" {
+            self.get_var("OLDPWD")
+        } else {
+            sys::home_of(user)
+        };
+        home.map(|h| (h, end))
+    }
+
+    fn expand_parts(&mut self, parts: &[WordPart], quoted: bool, split_literals: bool, tilde: bool, tilde_after_colon: bool, buf: &mut Buf) -> Result<()> {
+        let mut at_colon = false;
         for (i, part) in parts.iter().enumerate() {
+            let is_last = i + 1 == parts.len();
             match part {
                 WordPart::Literal(s) => {
                     let mut s = s.as_str();
-                    if tilde && i == 0 && !quoted && s.starts_with('~') {
-                        let end = s.find('/').unwrap_or(s.len());
-                        let user = &s[1..end];
-                        // `~user` must be the whole prefix; `~$x` is not expanded.
-                        let whole_prefix = end < s.len() || parts.len() == 1;
-                        let home = if !whole_prefix {
-                            None
-                        } else if user.is_empty() {
-                            self.get_var("HOME")
-                        } else {
-                            sys::home_of(user)
-                        };
-                        if let Some(h) = home {
+                    if tilde && !quoted && (i == 0 || (tilde_after_colon && at_colon)) {
+                        if let Some((h, end)) = self.expand_tilde_prefix(s, is_last, tilde_after_colon) {
                             buf.push_str(&h, true, false);
                             s = &s[end..];
                         }
                     }
+                    if tilde && tilde_after_colon && !quoted && s.contains(':') {
+                        while let Some(pos) = s.find(':') {
+                            buf.push_str(&s[..=pos], quoted, split_literals && !quoted);
+                            s = &s[pos + 1..];
+                            if let Some((h, end)) = self.expand_tilde_prefix(s, is_last, true) {
+                                buf.push_str(&h, true, false);
+                                s = &s[end..];
+                            }
+                        }
+                    }
+                    at_colon = !quoted && s.ends_with(':');
                     buf.push_str(s, quoted, split_literals && !quoted);
                 }
                 WordPart::Quoted(s) => {
+                    at_colon = false;
                     buf.pieces.push(Piece::Live);
                     buf.push_str(s, true, false);
                 }
                 WordPart::DoubleQuoted(inner) => {
-                    // "$@" with no parameters produces no field at all.
-                    let lone_at = matches!(inner.as_slice(), [WordPart::Param(Param { name, op: ParamOp::Plain, index: None, indirect: false })] if name == "@");
-                    if !(lone_at && self.positional.is_empty()) {
+                    at_colon = false;
+                    // "$@" / "${a[@]}" / "${!a[@]}" / "${@:2}" with no elements
+                    // produce no field at all.
+                    let is_at_list = matches!(
+                        inner.as_slice(),
+                        [WordPart::Param(Param { name, op, index, indirect: false })]
+                            if matches!(
+                                op,
+                                ParamOp::Plain
+                                    | ParamOp::Keys
+                                    | ParamOp::Substring { .. }
+                                    | ParamOp::TrimPrefix { .. }
+                                    | ParamOp::TrimSuffix { .. }
+                                    | ParamOp::Replace { .. }
+                                    | ParamOp::Case { .. }
+                                    | ParamOp::Transform(_)
+                            ) && (name == "@" || index.as_ref().and_then(|w| w.as_literal()) == Some("@"))
+                    );
+                    if !is_at_list {
                         buf.pieces.push(Piece::Live);
                     }
-                    self.expand_parts(inner, true, false, false, buf)?;
+                    self.expand_parts(inner, true, false, false, false, buf)?;
                 }
-                WordPart::Param(p) => self.expand_param(p, quoted, buf)?,
+                WordPart::Param(p) => {
+                    at_colon = false;
+                    self.expand_param(p, quoted, buf)?;
+                }
                 WordPart::CommandSubst(prog) => {
+                    at_colon = false;
                     let out = self.command_subst(prog);
                     buf.push_str(&out, quoted, !quoted);
                 }
                 WordPart::ProcSubst { output, prog } => {
+                    at_colon = false;
                     let path = self.proc_subst(*output, prog);
                     buf.push_str(&path, true, false);
                 }
                 WordPart::Arith(w) => {
+                    at_colon = false;
                     let text = self.expand_string(w)?;
                     let v = arith::eval(self, &text).map_err(|e| ExpandError(format!("arithmetic: {}", e)))?;
                     buf.push_str(&v.to_string(), quoted, !quoted);
@@ -169,6 +229,10 @@ impl Shell {
             }
         }
         Ok(())
+    }
+
+    fn ifs_sep(&self) -> String {
+        self.ifs().chars().next().map(String::from).unwrap_or_default()
     }
 
     pub(crate) fn param_value(&self, name: &str) -> Option<String> {
@@ -179,11 +243,18 @@ impl Shell {
             "#" => Some(self.positional.len().to_string()),
             "-" => Some(self.opts.flags()),
             "0" => Some(self.arg0.clone()),
-            "@" | "*" => {
+            "@" => {
                 if self.positional.is_empty() {
                     None
                 } else {
                     Some(self.positional.join(" "))
+                }
+            }
+            "*" => {
+                if self.positional.is_empty() {
+                    None
+                } else {
+                    Some(self.positional.join(&self.ifs_sep()))
                 }
             }
             n if n.chars().all(|c| c.is_ascii_digit()) => {
@@ -234,7 +305,10 @@ impl Shell {
                 }
                 _ => (target, None),
             };
-            if name.is_empty() {
+            let valid = flesh_syntax::is_name(&name)
+                || name.chars().all(|c| c.is_ascii_digit())
+                || (name.len() == 1 && "@*#?-$!".contains(&name));
+            if name.is_empty() || !valid {
                 return Err(ExpandError(format!("{}: invalid indirect expansion", p.name)));
             }
             let np = Param { name, op: p.op.clone(), index: index.or_else(|| p.index.clone()), indirect: false };
@@ -262,13 +336,23 @@ impl Shell {
                 ParamOp::Substring { offset, length } => {
                     let off = self.arith_word(offset)?;
                     let len = match length {
-                        Some(l) => Some(self.arith_word(l)?),
+                        Some(l) => {
+                            let v = self.arith_word(l)?;
+                            if v < 0 {
+                                return Err(ExpandError(format!("{}: substring expression < 0", v)));
+                            }
+                            Some(v)
+                        }
                         None => None,
                     };
-                    // ${@:0} includes $0, as in bash.
-                    let all: Vec<String> = if positional { std::iter::once(self.arg0.clone()).chain(items).collect() } else { items };
-                    let off = if positional && off < 0 { off } else { off };
-                    crate::bash::substring(&all, off, len)
+                    if positional {
+                        let all: Vec<String> = std::iter::once(self.arg0.clone()).chain(items).collect();
+                        crate::bash::substring(&all, off, len)
+                    } else if let Some(sliced) = self.array_slice_indexed(&p.name, off, len) {
+                        sliced
+                    } else {
+                        crate::bash::substring(&items, off, len)
+                    }
                 }
                 ParamOp::TrimPrefix { longest, pattern } => {
                     let pat = self.expand_pattern(pattern)?;
@@ -287,7 +371,8 @@ impl Shell {
                 ParamOp::Transform(op) => items.iter().map(|v| crate::bash::transform(v, *op)).collect(),
                 // Default and friends treat the list as one string.
                 _ => {
-                    let joined = if items.is_empty() { None } else { Some(items.join(" ")) };
+                    let sep = if star { self.ifs_sep() } else { " ".to_string() };
+                    let joined = if items.is_empty() { None } else { Some(items.join(&sep)) };
                     return self.expand_scalar(p, joined, quoted, buf);
                 }
             };
@@ -325,12 +410,12 @@ impl Shell {
                 if set(*null) {
                     val.clone().unwrap_or_default()
                 } else {
-                    return self.expand_parts(&word.parts, quoted, !quoted, true, buf);
+                    return self.expand_parts(&word.parts, quoted, !quoted, true, false, buf);
                 }
             }
             ParamOp::Alternative { null, word } => {
                 if set(*null) {
-                    return self.expand_parts(&word.parts, quoted, !quoted, true, buf);
+                    return self.expand_parts(&word.parts, quoted, !quoted, true, false, buf);
                 }
                 String::new()
             }
@@ -414,7 +499,7 @@ impl Shell {
     /// literally, as bash documents.
     pub(crate) fn expand_regex(&mut self, w: &Word) -> Result<String> {
         let mut buf = Buf::default();
-        self.expand_parts(&w.parts, false, false, false, &mut buf)?;
+        self.expand_parts(&w.parts, false, false, false, false, &mut buf)?;
         let chars: Vec<Ch> = buf.pieces.iter().filter_map(|p| if let Piece::Ch(c) = p { Some(*c) } else { None }).collect();
         let mut out = String::new();
         // Inside a bracket expression a backslash is an ordinary member, so
@@ -600,7 +685,6 @@ impl Shell {
         sys::close(r);
         let st = sys::wait_pid(pid);
         self.cmdsub_status = Some(st);
-        self.status = st;
         let mut s = crate::bytes::decode(&out);
         while s.ends_with('\n') {
             s.pop();
@@ -676,6 +760,8 @@ impl Shell {
         self.in_subshell = true;
         self.opts.interactive = false;
         self.jobs.clear();
+        self.procsubst_fds.clear();
+        self.procsubst_pids.clear();
     }
 
     pub(crate) fn exit_child(&mut self) -> ! {
@@ -685,12 +771,12 @@ impl Shell {
     }
 }
 
-fn join_pieces(pieces: &[Piece]) -> String {
+fn join_pieces(pieces: &[Piece], sep: &str) -> String {
     let mut s = String::new();
     for p in pieces {
         match p {
             Piece::Ch(c) => s.push(c.c),
-            Piece::Break => s.push(' '),
+            Piece::Break => s.push_str(sep),
             Piece::Live => {}
         }
     }
@@ -700,7 +786,7 @@ fn join_pieces(pieces: &[Piece]) -> String {
 fn to_pattern(chars: &[Ch]) -> String {
     let mut s = String::new();
     for ch in chars {
-        if ch.quoted && matches!(ch.c, '*' | '?' | '[' | ']' | '\\' | '!' | '^' | '-') {
+        if ch.quoted && matches!(ch.c, '*' | '?' | '[' | ']' | '\\' | '!' | '^' | '-' | '+' | '@' | '(' | ')' | '|') {
             s.push('\\');
         }
         s.push(ch.c);

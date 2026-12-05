@@ -43,17 +43,21 @@ fn describe(sh: &Shell, name: &str) -> Option<String> {
             format!("declare {} {}=({})", flags, name, items.join(" "))
         }
         Some(Array::Assoc(m)) => {
-            let items: Vec<String> = m.iter().map(|(k, v)| format!("[{}]={} ", k, quote(v))).collect();
-            format!("declare {} {}=({})", flags, name, items.concat())
+            let items: Vec<String> = m.iter().map(|(k, v)| format!("[{}]={}", quote(k), quote(v))).collect();
+            format!("declare {} {}=({})", flags, name, items.join(" "))
         }
-        None => format!("declare {} {}={}", flags, name, quote(&v.value)),
+        None => match &v.value {
+            Some(val) => format!("declare {} {}={}", flags, name, quote(val)),
+            None => format!("declare {} {}", flags, name),
+        },
     })
 }
 
 fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
     let cmd = args[0].as_str();
-    let (mut indexed, mut assoc, mut readonly, mut export, mut global, mut print, mut funcs) =
-        (false, false, false, false, false, false, false);
+    let (mut indexed, mut assoc, mut readonly, mut global, mut print, mut funcs) =
+        (false, false, false, false, false, false);
+    let mut export: Option<bool> = None;
     let mut func_names_only = false;
     let (mut attr_i, mut attr_l, mut attr_u): (Option<bool>, Option<bool>, Option<bool>) = (None, None, None);
     let mut attr_n: Option<bool> = None;
@@ -68,10 +72,25 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
             let on = a.starts_with('-');
             for c in a[1..].chars() {
                 match c {
-                    'a' => indexed = true,
-                    'A' => assoc = true,
-                    'r' => readonly = true,
-                    'x' => export = true,
+                    'a' => {
+                        if !on {
+                            return usage(sh, cmd, "+a: cannot destroy array variables this way");
+                        }
+                        indexed = true;
+                    }
+                    'A' => {
+                        if !on {
+                            return usage(sh, cmd, "+A: cannot destroy array variables this way");
+                        }
+                        assoc = true;
+                    }
+                    'r' => {
+                        if !on {
+                            return usage(sh, cmd, "+r: cannot remove readonly attribute");
+                        }
+                        readonly = true;
+                    }
+                    'x' => export = Some(on),
                     'g' => global = true,
                     'p' => print = true,
                     'f' => funcs = true,
@@ -120,7 +139,11 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
         for f in defined {
             if names.is_empty() || names.contains(&f) {
                 if func_names_only {
-                    out.push_str(&format!("{}\n", f));
+                    if names.is_empty() {
+                        out.push_str(&format!("declare -f {}\n", f));
+                    } else {
+                        out.push_str(&format!("{}\n", f));
+                    }
                 } else {
                     out.push_str(&format!("{}\n", sh.function_source(&f).unwrap_or_default()));
                 }
@@ -129,8 +152,45 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
         sh.out(&out);
         return st;
     }
-    if print || (names.is_empty() && !force_local) {
-        let list: Vec<String> = if names.is_empty() { sh.vars_sorted().into_iter().map(|(k, _)| k.clone()).collect() } else { names.clone() };
+    if print || names.is_empty() {
+        let filter_matches = |v: &flesh_exec::Var| -> bool {
+            if indexed && !matches!(v.array, Some(Array::Indexed(_))) {
+                return false;
+            }
+            if assoc && !matches!(v.array, Some(Array::Assoc(_))) {
+                return false;
+            }
+            if readonly && !v.readonly {
+                return false;
+            }
+            if export == Some(true) && !v.exported {
+                return false;
+            }
+            if attr_i == Some(true) && !v.integer {
+                return false;
+            }
+            if attr_l == Some(true) && !v.lower {
+                return false;
+            }
+            if attr_u == Some(true) && !v.upper {
+                return false;
+            }
+            if attr_n == Some(true) && !v.nameref {
+                return false;
+            }
+            true
+        };
+        let list: Vec<String> = if names.is_empty() {
+            if force_local {
+                let mut locals = sh.local_frame_names().unwrap_or_default();
+                locals.sort();
+                locals.into_iter().filter(|k| sh.var_raw(k).is_some_and(filter_matches)).collect()
+            } else {
+                sh.vars_sorted().into_iter().filter(|(_, v)| filter_matches(v)).map(|(k, _)| k.clone()).collect()
+            }
+        } else {
+            names.clone()
+        };
         let mut out = String::new();
         let mut st = 0;
         for n in list {
@@ -151,9 +211,12 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
     let make_local = force_local || (sh.in_function() && !global);
     let mut st = 0;
     for spec in names {
-        let (name, value) = match spec.split_once('=') {
-            Some((n, v)) => (n.trim_end_matches('+').to_string(), Some(v.to_string())),
-            None => (spec.clone(), None),
+        let (name, append, value) = match spec.split_once('=') {
+            Some((lhs, v)) => match lhs.strip_suffix('+') {
+                Some(n) => (n.to_string(), true, Some(v.to_string())),
+                None => (lhs.to_string(), false, Some(v.to_string())),
+            },
+            None => (spec.clone(), false, None),
         };
         if !flesh_syntax::is_name(&name) {
             sh.error(&format!("{}: `{}': not a valid identifier", cmd, spec));
@@ -180,8 +243,10 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                 st = 1;
                 continue;
             }
-            if export {
-                sh.export_var(&name);
+            match export {
+                Some(true) => sh.export_var(&name),
+                Some(false) => sh.unexport_var(&name),
+                None => {}
             }
             if readonly {
                 sh.set_readonly(&name);
@@ -192,9 +257,9 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
             sh.set_attrs(&name, attr_i, attr_l, attr_u);
         }
         if let Some(v) = value {
-            let v = if spec.contains("+=") && sh.is_integer(&name) {
+            let v = if append && sh.is_integer(&name) {
                 format!("({})+({})", sh.get_var(&name).filter(|x| !x.is_empty()).unwrap_or_else(|| "0".into()), v)
-            } else if spec.contains("+=") {
+            } else if append {
                 format!("{}{}", sh.get_var(&name).unwrap_or_default(), v)
             } else {
                 v
@@ -205,8 +270,10 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                 continue;
             }
         }
-        if export {
-            sh.export_var(&name);
+        match export {
+            Some(true) => sh.export_var(&name),
+            Some(false) => sh.unexport_var(&name),
+            None => {}
         }
         if readonly {
             sh.set_readonly(&name);

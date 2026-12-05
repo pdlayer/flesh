@@ -8,6 +8,7 @@ pub const TRAP_ERR: i32 = -1;
 impl Shell {
     /// None restores the default action, Some("") ignores the signal.
     pub fn set_trap(&mut self, sig: i32, action: Option<String>) {
+        self.subshell_traps = None;
         match &action {
             None => {
                 self.traps.remove(&sig);
@@ -45,7 +46,8 @@ impl Shell {
     }
 
     pub fn traps_sorted(&self) -> Vec<(i32, String)> {
-        let mut v: Vec<(i32, String)> = self.traps.iter().map(|(k, v)| (*k, v.clone())).collect();
+        let map = self.subshell_traps.as_ref().unwrap_or(&self.traps);
+        let mut v: Vec<(i32, String)> = map.iter().map(|(k, v)| (*k, v.clone())).collect();
         v.sort();
         v
     }
@@ -105,6 +107,7 @@ impl Shell {
     /// trap commands (POSIX 2.12). With `set -E` (`errtrace`), the ERR
     /// trap is inherited by subshells as in bash.
     pub(crate) fn reset_traps_for_child(&mut self) {
+        self.subshell_traps = Some(self.traps.clone());
         let keep_err = self.opts.errtrace;
         let caught: Vec<i32> = self
             .traps

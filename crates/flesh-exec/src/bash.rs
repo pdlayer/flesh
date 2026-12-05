@@ -31,7 +31,7 @@ impl Shell {
                     "=~" => {
                         let re = self.expand_regex(r)?;
                         let compiled = crate::regex::Regex::new(&re).map_err(|e| ExpandError(format!("=~: {}: {}", re, e)))?;
-                        match compiled.captures(&a) {
+                        match compiled.captures_nocase(&a, self.opts.nocasematch) {
                             Some(caps) => {
                                 let items = caps.into_iter().map(|c| (None, c.unwrap_or_default())).collect();
                                 let _ = self.set_array("BASH_REMATCH", items, false);
@@ -77,11 +77,22 @@ impl Shell {
             "-n" => !s.is_empty(),
             "-z" => s.is_empty(),
             "-v" => match s.split_once('[') {
-                Some((n, k)) => {
-                    let k = k.trim_end_matches(']');
-                    self.array_get(n, k).is_some()
-                }
-                None => self.var(s).is_some(),
+                Some((n, rest)) => match rest.strip_suffix(']') {
+                    Some("@") | Some("*") => !self.array_values(n).is_empty(),
+                    Some(k) => {
+                        let key = if self.is_assoc(n) {
+                            k.to_string()
+                        } else {
+                            match arith::eval(self, k) {
+                                Ok(v) => v.to_string(),
+                                Err(_) => return Ok(false),
+                            }
+                        };
+                        self.array_get(n, &key).is_some()
+                    }
+                    None => false,
+                },
+                None => self.var(s).is_some_and(|v| v.is_set()),
             },
             "-o" => self.opts.get(s).unwrap_or(false),
             "-a" | "-e" => meta().is_ok(),
@@ -114,20 +125,12 @@ impl Shell {
     }
 
     /// Brace expansion of a word: `a{b,c}` gives `ab ac`, `{1..3}` gives
-    /// `1 2 3`. Only unquoted text takes part, as in bash.
+    /// `1 2 3`, `{$a,$b}` and `{"a,b",c}` work across parts. Only unquoted
+    /// braces/commas take part, as in bash.
     pub(crate) fn brace_expand(&self, w: &Word) -> Vec<Word> {
-        for (i, part) in w.parts.iter().enumerate() {
-            let WordPart::Literal(s) = part else { continue };
-            let Some(alts) = expand_braces(s) else { continue };
+        if let Some(expanded) = expand_word_braces(w) {
             let mut out = Vec::new();
-            for alt in alts {
-                let mut parts = w.parts.clone();
-                if alt.is_empty() {
-                    parts.remove(i);
-                } else {
-                    parts[i] = WordPart::Literal(alt);
-                }
-                let nw = Word { parts, span: w.span };
+            for nw in expanded {
                 out.extend(self.brace_expand(&nw));
             }
             return out;
@@ -152,13 +155,14 @@ impl Shell {
                 self.run_program(prog);
                 self.exit_child();
             }
-            Ok(_) => {
+            Ok(pid) => {
                 let (keep, other) = if output { (w, r) } else { (r, w) };
                 sys::close(other);
                 // The command reads /dev/fd/N after exec, so this end must
                 // survive it.
                 unsafe { libc::fcntl(keep, libc::F_SETFD, 0) };
                 self.procsubst_fds.push(keep);
+                self.procsubst_pids.push(pid);
                 format!("/dev/fd/{}", keep)
             }
             Err(_) => {
@@ -169,9 +173,12 @@ impl Shell {
         }
     }
 
-    pub(crate) fn close_procsubst(&mut self) {
-        for fd in std::mem::take(&mut self.procsubst_fds) {
+    pub(crate) fn close_procsubst_since(&mut self, fd_mark: usize, pid_mark: usize) {
+        for fd in self.procsubst_fds.drain(fd_mark..) {
             sys::close(fd);
+        }
+        for pid in self.procsubst_pids.drain(pid_mark..) {
+            let _ = sys::wait_pid(pid);
         }
     }
 }
@@ -198,6 +205,7 @@ fn file_binary(a: &str, op: &str, b: &str) -> bool {
 
 /// Expands the first valid brace expression in `s`, recursively. None if
 /// there is none (a lone `{x}` or `{}` stays as written).
+#[cfg(test)]
 pub(crate) fn expand_braces(s: &str) -> Option<Vec<String>> {
     let c: Vec<char> = s.chars().collect();
     let mut start = 0;
@@ -330,8 +338,8 @@ pub(crate) fn replace(v: &str, pat: &str, with: &str, mode: ReplaceMode, mo: pat
             let mut k = 0;
             while k < b.len() {
                 let i = b[k];
-                // Longest match starting here.
-                let hit = b[k + 1..].iter().rev().find(|&&j| pattern::matches_with(pat, &v[i..j], mo)).copied();
+                // Longest match starting here (including empty match at i..i).
+                let hit = b[k..].iter().rev().find(|&&j| pattern::matches_with(pat, &v[i..j], mo)).copied();
                 match hit {
                     Some(j) => {
                         out.push_str(with);
@@ -339,7 +347,15 @@ pub(crate) fn replace(v: &str, pat: &str, with: &str, mode: ReplaceMode, mo: pat
                             out.push_str(&v[j..]);
                             return out;
                         }
-                        k = b.iter().position(|&x| x == j).unwrap();
+                        if j == i {
+                            // Zero-width match: emit one char (if any) and advance.
+                            if k + 1 < b.len() {
+                                out.push_str(&v[i..b[k + 1]]);
+                            }
+                            k += 1;
+                        } else {
+                            k = b.iter().position(|&x| x == j).unwrap();
+                        }
                     }
                     None => {
                         if k + 1 < b.len() {
@@ -422,13 +438,119 @@ pub(crate) fn quote_value(s: &str) -> String {
 /// `${v:offset:length}` on characters; negative values count from the end.
 pub(crate) fn substring<T: Clone>(items: &[T], offset: i64, length: Option<i64>) -> Vec<T> {
     let n = items.len() as i64;
-    let start = if offset < 0 { (n + offset).max(0) } else { offset.min(n) };
+    let start = if offset < 0 {
+        let s = n + offset;
+        if s < 0 {
+            return Vec::new();
+        }
+        s
+    } else {
+        offset.min(n)
+    };
     let end = match length {
         None => n,
         Some(l) if l < 0 => (n + l).max(start),
         Some(l) => (start + l).min(n),
     };
     items[start as usize..end as usize].to_vec()
+}
+
+/// Expands the first unquoted `{a,b}` or `{1..5}` across all `WordPart`s of
+/// a word (so `{$a,$b}` and `{"a,b",c}` expand properly).
+fn expand_word_braces(w: &Word) -> Option<Vec<Word>> {
+    // Find each unquoted `{` in Literal parts and look for a matching unquoted `}`.
+    for open_pi in 0..w.parts.len() {
+        let WordPart::Literal(open_s) = &w.parts[open_pi] else { continue };
+        for (open_bi, ch) in open_s.char_indices() {
+            if ch != '{' {
+                continue;
+            }
+            // Scan forward from (open_pi, open_bi + 1) for top-level commas and matching `}`.
+            let mut depth = 0usize;
+            let mut alts: Vec<Vec<WordPart>> = Vec::new();
+            let mut cur: Vec<WordPart> = Vec::new();
+            let mut found_close: Option<(usize, usize)> = None;
+
+            let mut pi = open_pi;
+            let mut start_in_part = open_bi + 1;
+            'scan: while pi < w.parts.len() {
+                match &w.parts[pi] {
+                    WordPart::Literal(s) => {
+                        let mut seg_start = start_in_part;
+                        for (bi, c) in s[start_in_part..].char_indices() {
+                            let abs = start_in_part + bi;
+                            match c {
+                                '{' => depth += 1,
+                                ',' if depth == 0 => {
+                                    if abs > seg_start {
+                                        cur.push(WordPart::Literal(s[seg_start..abs].to_string()));
+                                    }
+                                    alts.push(std::mem::take(&mut cur));
+                                    seg_start = abs + 1;
+                                }
+                                '}' if depth == 0 => {
+                                    if abs > seg_start {
+                                        cur.push(WordPart::Literal(s[seg_start..abs].to_string()));
+                                    }
+                                    alts.push(std::mem::take(&mut cur));
+                                    found_close = Some((pi, abs));
+                                    break 'scan;
+                                }
+                                '}' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        if seg_start < s.len() {
+                            cur.push(WordPart::Literal(s[seg_start..].to_string()));
+                        }
+                    }
+                    other => cur.push(other.clone()),
+                }
+                pi += 1;
+                start_in_part = 0;
+            }
+
+            let Some((close_pi, close_bi)) = found_close else { continue };
+
+            let expanded_alts: Vec<Vec<WordPart>> = if alts.len() >= 2 {
+                alts
+            } else if alts.len() == 1 {
+                if let [WordPart::Literal(body)] = alts[0].as_slice() {
+                    if let Some(seq) = sequence(body) {
+                        seq.into_iter().map(|s| vec![WordPart::Literal(s)]).collect()
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+
+            let mut prefix: Vec<WordPart> = w.parts[..open_pi].to_vec();
+            if open_bi > 0 {
+                prefix.push(WordPart::Literal(open_s[..open_bi].to_string()));
+            }
+            let mut suffix: Vec<WordPart> = Vec::new();
+            if let WordPart::Literal(close_s) = &w.parts[close_pi] {
+                if close_bi + 1 < close_s.len() {
+                    suffix.push(WordPart::Literal(close_s[close_bi + 1..].to_string()));
+                }
+            }
+            suffix.extend(w.parts[close_pi + 1..].iter().cloned());
+
+            let mut out = Vec::with_capacity(expanded_alts.len());
+            for alt in expanded_alts {
+                let mut parts = prefix.clone();
+                parts.extend(alt);
+                parts.extend(suffix.clone());
+                out.push(Word { parts, span: w.span });
+            }
+            return Some(out);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

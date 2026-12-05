@@ -30,7 +30,7 @@ fn classify(sh: &Shell, name: &str, skip_functions: bool) -> Option<Kind> {
     if sh.builtin(name).is_some() {
         return Some(Kind::Builtin);
     }
-    sh.find_in_path(name).filter(|p| !name.contains('/') || std::path::Path::new(p).exists()).map(Kind::File)
+    sh.find_in_path(name).filter(|p| !name.contains('/') || flesh_exec::sys::is_executable(p)).map(Kind::File)
 }
 
 fn describe(name: &str, k: &Kind) -> String {

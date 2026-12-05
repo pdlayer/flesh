@@ -7,13 +7,15 @@ use crate::usage;
 use crate::vars::shell_quote;
 
 pub fn getopts(sh: &mut Shell, args: &[String]) -> i32 {
-    if args.len() < 3 {
+    let start = if args.get(1).map(String::as_str) == Some("--") { 2 } else { 1 };
+    if args.len() < start + 2 {
         return usage(sh, "getopts", "usage: getopts optstring name [arg...]");
     }
-    let optstring = args[1].as_str();
-    let name = args[2].clone();
-    let params: Vec<String> = if args.len() > 3 { args[3..].to_vec() } else { sh.positional.clone() };
+    let optstring = args[start].as_str();
+    let name = args[start + 1].clone();
+    let params: Vec<String> = if args.len() > start + 2 { args[start + 2..].to_vec() } else { sh.positional.clone() };
     let silent = optstring.starts_with(':');
+    let opterr = !silent && sh.get_var("OPTERR").as_deref() != Some("0");
     let spec = optstring.trim_start_matches(':');
 
     let optind_text = sh.get_var("OPTIND").unwrap_or_default();
@@ -41,8 +43,13 @@ pub fn getopts(sh: &mut Shell, args: &[String]) -> i32 {
         }
         sh.getopts_pos = 1;
     }
-    let arg: Vec<char> = params[optind - 1].chars().collect();
-    let c = arg[sh.getopts_pos];
+    let Some(raw_arg) = params.get(optind - 1) else {
+        return finish(sh, optind);
+    };
+    let arg: Vec<char> = raw_arg.chars().collect();
+    let Some(&c) = arg.get(sh.getopts_pos) else {
+        return finish(sh, optind);
+    };
     sh.getopts_pos += 1;
     let at_end = sh.getopts_pos >= arg.len();
 
@@ -53,7 +60,7 @@ pub fn getopts(sh: &mut Shell, args: &[String]) -> i32 {
     if !known {
         if silent {
             optarg = Some(c.to_string());
-        } else {
+        } else if opterr {
             sh.error(&format!("getopts: illegal option -- {}", c));
         }
         result = "?".into();
@@ -68,7 +75,9 @@ pub fn getopts(sh: &mut Shell, args: &[String]) -> i32 {
             optarg = Some(c.to_string());
             result = ":".into();
         } else {
-            sh.error(&format!("getopts: option requires an argument -- {}", c));
+            if opterr {
+                sh.error(&format!("getopts: option requires an argument -- {}", c));
+            }
             result = "?".into();
         }
     }

@@ -18,7 +18,9 @@ pub struct Builtin {
 
 #[derive(Debug, Clone, Default)]
 pub struct Var {
-    pub value: String,
+    /// `None` when the variable was declared with attributes (`export x`,
+    /// `readonly x`, `declare -i x`) without being assigned a value yet.
+    pub value: Option<String>,
     pub exported: bool,
     pub readonly: bool,
     /// bash arrays; `value` is unused while this is set.
@@ -33,10 +35,25 @@ pub struct Var {
     pub nameref: bool,
 }
 
+impl Var {
+    pub fn is_set(&self) -> bool {
+        self.value.is_some() || self.array.as_ref().is_some_and(|a| !a.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Array {
     Indexed(std::collections::BTreeMap<i64, String>),
     Assoc(std::collections::BTreeMap<String, String>),
+}
+
+impl Array {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Array::Indexed(m) => m.is_empty(),
+            Array::Assoc(m) => m.is_empty(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -413,6 +430,9 @@ pub struct Shell {
     pub current_line: String,
     /// Trap actions by signal number; 0 is EXIT. An empty action ignores.
     pub(crate) traps: HashMap<i32, String>,
+    /// Snapshot of parent traps shown by bare `trap` in a subshell until
+    /// that subshell installs or resets a trap (POSIX 2.12).
+    pub(crate) subshell_traps: Option<HashMap<i32, String>>,
     pub(crate) in_trap: bool,
     pub(crate) in_err_trap: bool,
     pub aliases: Rc<HashMap<String, String>>,
@@ -440,6 +460,7 @@ pub struct Shell {
     /// Read/write ends kept open for `<( )` and `>( )` until the command
     /// using them is done.
     pub(crate) procsubst_fds: Vec<i32>,
+    pub(crate) procsubst_pids: Vec<i32>,
     /// Line of the command running now.
     pub lineno: usize,
     /// Scripts and `-c` say which line an error comes from; an interactive
@@ -487,6 +508,7 @@ impl Shell {
             termios: None,
             current_line: String::new(),
             traps: HashMap::new(),
+            subshell_traps: None,
             in_trap: false,
             in_err_trap: false,
             aliases: Rc::new(HashMap::new()),
@@ -506,6 +528,7 @@ impl Shell {
             in_subshell: false,
             local_frames: Vec::new(),
             procsubst_fds: Vec::new(),
+            procsubst_pids: Vec::new(),
             lineno: 0,
             report_lines: false,
             shell_pid: sys::getpid(),
@@ -523,12 +546,12 @@ impl Shell {
         for (k, v) in std::env::vars_os() {
             let k = crate::bytes::decode_os(&k);
             if flesh_syntax::is_name(&k) {
-                self.vars.insert(k, Var { value: crate::bytes::decode_os(&v), exported: true, ..Default::default() });
+                self.vars.insert(k, Var { value: Some(crate::bytes::decode_os(&v)), exported: true, ..Default::default() });
             }
         }
         // IFS is never inherited: a hostile environment could otherwise
         // change how every script splits words.
-        self.vars.insert("IFS".into(), Var { value: " \t\n".into(), ..Default::default() });
+        self.vars.insert("IFS".into(), Var { value: Some(" \t\n".into()), ..Default::default() });
         let defaults = [
             ("PS1", if sys::geteuid() == 0 { "# " } else { "$ " }),
             ("PS2", "> "),
@@ -537,17 +560,17 @@ impl Shell {
         ];
         for (k, v) in defaults {
             if !self.vars.contains_key(k) || k == "OPTIND" {
-                self.vars.insert(k.into(), Var { value: v.into(), ..Default::default() });
+                self.vars.insert(k.into(), Var { value: Some(v.into()), ..Default::default() });
             }
         }
-        self.vars.insert("PPID".into(), Var { value: sys::getppid().to_string(), ..Default::default() });
+        self.vars.insert("PPID".into(), Var { value: Some(sys::getppid().to_string()), ..Default::default() });
         // Keep an inherited PWD only if it really names the current
         // directory, so `pwd` keeps the user's symlinked path.
         let cwd = std::env::current_dir().ok().map(|p| crate::bytes::decode_os(p.as_os_str()));
         let inherited = self.get_var("PWD").filter(|p| p.starts_with('/') && same_file(p, "."));
         let pwd = inherited.or(cwd).unwrap_or_default();
         let exported = self.vars.get("PWD").map(|v| v.exported).unwrap_or(false);
-        self.vars.insert("PWD".into(), Var { value: pwd, exported, ..Default::default() });
+        self.vars.insert("PWD".into(), Var { value: Some(pwd), exported, ..Default::default() });
     }
 
     // ---- variables ----
@@ -555,13 +578,16 @@ impl Shell {
     /// The variable a name stands for, following `declare -n` references
     /// (at most 8 deep, so a loop of references cannot hang the shell).
     pub fn resolved<'n>(&self, name: &'n str) -> std::borrow::Cow<'n, str> {
-        if !self.vars.get(name).is_some_and(|v| v.nameref && !v.value.is_empty()) {
+        if !self.vars.get(name).is_some_and(|v| v.nameref && v.value.as_deref().is_some_and(|s| !s.is_empty())) {
             return std::borrow::Cow::Borrowed(name);
         }
         let mut n = name.to_string();
         for _ in 0..8 {
             match self.vars.get(&n) {
-                Some(v) if v.nameref && !v.value.is_empty() => n = v.value.clone(),
+                Some(v) if v.nameref => match v.value.as_deref() {
+                    Some(t) if !t.is_empty() => n = t.to_string(),
+                    _ => break,
+                },
                 _ => break,
             }
         }
@@ -581,7 +607,7 @@ impl Shell {
         }
         v.nameref = on;
         if let Some(t) = target {
-            v.value = t.to_string();
+            v.value = Some(t.to_string());
             v.array = None;
         }
         Ok(())
@@ -609,7 +635,7 @@ impl Shell {
             // `$a` on an array means element 0, as in bash.
             Some(Array::Indexed(m)) => m.get(&0).cloned(),
             Some(Array::Assoc(m)) => m.get("0").cloned(),
-            None => Some(v.value.clone()),
+            None => v.value.clone(),
         }
     }
 
@@ -684,7 +710,7 @@ impl Shell {
             Some(Array::Assoc(m)) => {
                 m.insert("0".into(), value.to_string());
             }
-            None => v.value = value.to_string(),
+            None => v.value = Some(value.to_string()),
         }
         if allexport {
             v.exported = true;
@@ -717,11 +743,14 @@ impl Shell {
         match (&v.array, assoc) {
             (Some(Array::Assoc(_)), true) | (Some(Array::Indexed(_)), false) => {}
             (Some(_), _) => return Err(VarError(format!("{}: cannot convert array type", name))),
-            (None, true) => v.array = Some(Array::Assoc(Default::default())),
+            (None, true) => {
+                v.value = None;
+                v.array = Some(Array::Assoc(Default::default()));
+            }
             (None, false) => {
                 let mut m = std::collections::BTreeMap::new();
-                if !v.value.is_empty() {
-                    m.insert(0, std::mem::take(&mut v.value));
+                if let Some(val) = v.value.take() {
+                    m.insert(0, val);
                 }
                 v.array = Some(Array::Indexed(m));
             }
@@ -750,7 +779,7 @@ impl Shell {
                 let i = Self::resolve_index(m, key.parse().ok()?);
                 m.get(&i).cloned()
             }
-            None if key == "0" => Some(v.value.clone()),
+            None if key == "0" => v.value.clone(),
             None => None,
         }
     }
@@ -763,9 +792,35 @@ impl Shell {
             Some(v) => match &v.array {
                 Some(Array::Indexed(m)) => m.values().cloned().collect(),
                 Some(Array::Assoc(m)) => m.values().cloned().collect(),
-                None => vec![v.value.clone()],
+                None => v.value.iter().cloned().collect(),
             },
         }
+    }
+
+    /// Sparse indexed array slicing (`${a[@]:offset[:length]}`): in bash,
+    /// `offset` is an array index (not a position in the dense value list)
+    /// and `length` is the maximum number of elements to take.
+    pub fn array_slice_indexed(&self, name: &str, offset: i64, length: Option<i64>) -> Option<Vec<String>> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
+        let v = self.vars.get(name)?;
+        let Array::Indexed(m) = v.array.as_ref()? else { return None };
+        let start = if offset < 0 {
+            let Some(&last) = m.keys().next_back() else { return Some(Vec::new()) };
+            let s = last + 1 + offset;
+            if s < 0 {
+                return Some(Vec::new());
+            }
+            s
+        } else {
+            offset
+        };
+        let iter = m.range(start..).map(|(_, val)| val.clone());
+        let out = match length {
+            Some(l) => iter.take(l.max(0) as usize).collect(),
+            None => iter.collect(),
+        };
+        Some(out)
     }
 
     pub fn array_keys(&self, name: &str) -> Vec<String> {
@@ -776,7 +831,7 @@ impl Shell {
             Some(v) => match &v.array {
                 Some(Array::Indexed(m)) => m.keys().map(|k| k.to_string()).collect(),
                 Some(Array::Assoc(m)) => m.keys().cloned().collect(),
-                None => vec!["0".into()],
+                None => if v.value.is_some() { vec!["0".into()] } else { Vec::new() },
             },
         }
     }
@@ -784,13 +839,23 @@ impl Shell {
     pub fn set_element(&mut self, name: &str, key: &str, value: &str, append: bool) -> Result<(), VarError> {
         let resolved = self.resolved(name);
         let name: &str = &resolved;
-        let owned;
-        let value = if self.vars.get(name).is_some_and(|v| v.integer || v.lower || v.upper) {
-            owned = self.transform_value(name, value)?;
-            owned.as_str()
+        let is_int = self.vars.get(name).is_some_and(|v| v.integer);
+        let expr_owned;
+        let effective_val = if append && is_int {
+            let prev = self.array_get(name, key).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".into());
+            expr_owned = format!("({})+({})", prev, value);
+            expr_owned.as_str()
         } else {
             value
         };
+        let owned;
+        let value = if self.vars.get(name).is_some_and(|v| v.integer || v.lower || v.upper) {
+            owned = self.transform_value(name, effective_val)?;
+            owned.as_str()
+        } else {
+            effective_val
+        };
+        let append = append && !is_int;
         let assoc = self.is_assoc(name);
         self.declare_array(name, assoc)?;
         let v = self.vars.get_mut(name).unwrap();
@@ -829,7 +894,7 @@ impl Shell {
             }
             let fresh = if assoc { Array::Assoc(Default::default()) } else { Array::Indexed(Default::default()) };
             let v = self.vars.entry(name.to_string()).or_default();
-            v.value.clear();
+            v.value = None;
             v.array = Some(fresh);
         } else {
             self.declare_array(name, assoc)?;
@@ -940,14 +1005,35 @@ impl Shell {
         self.vars.entry(name.to_string()).or_default().exported = true;
     }
 
+    pub fn unexport_var(&mut self, name: &str) {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
+        if let Some(v) = self.vars.get_mut(name) {
+            v.exported = false;
+        }
+    }
+
     pub fn set_readonly(&mut self, name: &str) {
         let resolved = self.resolved(name);
         let name: &str = &resolved;
         self.vars.entry(name.to_string()).or_default().readonly = true;
     }
 
+    pub(crate) fn clear_readonly(&mut self, name: &str) {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
+        if let Some(v) = self.vars.get_mut(name) {
+            v.readonly = false;
+        }
+    }
+
+    pub fn local_frame_names(&self) -> Option<Vec<String>> {
+        self.local_frames.last().map(|f| f.iter().map(|(n, _)| n.clone()).collect())
+    }
+
     pub(crate) fn vars_snapshot(&self, name: &str) -> Option<Var> {
-        self.vars.get(name).cloned()
+        let resolved = self.resolved(name);
+        self.vars.get(resolved.as_ref()).cloned()
     }
 
     pub(crate) fn restore_var(&mut self, name: &str, v: Option<Var>) {
@@ -972,8 +1058,13 @@ impl Shell {
         let mut env: HashMap<&str, &str> = self
             .vars
             .iter()
-            .filter(|(_, v)| v.exported && v.array.is_none())
-            .map(|(k, v)| (k.as_str(), v.value.as_str()))
+            .filter_map(|(k, v)| {
+                if v.exported && v.array.is_none() {
+                    v.value.as_deref().map(|val| (k.as_str(), val))
+                } else {
+                    None
+                }
+            })
             .collect();
         for (k, v) in extra {
             env.insert(k, v);
@@ -1065,6 +1156,8 @@ impl Shell {
 
     fn run_source_inner(&mut self, src: &str) -> i32 {
         let mut p = Parser::new(src);
+        let mut ran = false;
+        let mut syntax_err = false;
         loop {
             // Aliases and bash options changed by one command apply from
             // the next one on.
@@ -1075,6 +1168,7 @@ impl Shell {
                     if self.opts.noexec && !self.opts.interactive {
                         continue;
                     }
+                    ran = true;
                     self.run_program(&prog);
                     if self.flow == Flow::Discard && self.run_depth == 1 && self.func_depth == 0 {
                         self.flow = Flow::Normal;
@@ -1085,6 +1179,7 @@ impl Shell {
                 }
                 Ok(None) => break,
                 Err(e) => {
+                    syntax_err = true;
                     self.lineno = p.line_of(e.pos);
                     self.error(&format!("syntax error: {}", e.message));
                     self.status = 2;
@@ -1095,6 +1190,9 @@ impl Shell {
                     break;
                 }
             }
+        }
+        if !ran && !syntax_err {
+            self.status = 0;
         }
         self.status
     }

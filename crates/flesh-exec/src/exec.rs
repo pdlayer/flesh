@@ -219,23 +219,28 @@ impl Shell {
     /// `in_child` means this process was forked just for this command, so
     /// an external program can replace it instead of forking again.
     fn run_command(&mut self, cmd: &Command, in_child: bool) -> i32 {
+        let fd_mark = self.procsubst_fds.len();
+        let pid_mark = self.procsubst_pids.len();
         let st = match cmd {
             Command::Simple(sc) => {
                 let st = self.run_simple(sc, in_child);
-                self.close_procsubst();
+                self.close_procsubst_since(fd_mark, pid_mark);
                 st
             }
             Command::Compound(cc, redirs) => {
                 let saved = match self.apply_redirects(redirs) {
                     Ok(s) => s,
                     Err(e) => {
+                        self.close_procsubst_since(fd_mark, pid_mark);
                         self.error(&e);
                         self.status = 1;
+                        self.check_errexit(1);
                         return 1;
                     }
                 };
                 let st = self.run_compound(cc, in_child);
                 self.restore_fds(saved);
+                self.close_procsubst_since(fd_mark, pid_mark);
                 st
             }
             Command::FunctionDef(f) => {
@@ -359,10 +364,12 @@ impl Shell {
                 };
                 if let Err(e) = eval(self, init, 0) {
                     self.error(&format!("for: {}", e));
+                    self.check_errexit(1);
                     return 1;
                 }
                 self.loop_depth += 1;
                 let mut st = 0;
+                let mut arith_err = false;
                 loop {
                     match eval(self, cond, 1) {
                         Ok(0) => break,
@@ -370,6 +377,7 @@ impl Shell {
                         Err(e) => {
                             self.error(&format!("for: {}", e));
                             st = 1;
+                            arith_err = true;
                             break;
                         }
                     }
@@ -380,10 +388,14 @@ impl Shell {
                     if let Err(e) = eval(self, step, 0) {
                         self.error(&format!("for: {}", e));
                         st = 1;
+                        arith_err = true;
                         break;
                     }
                 }
                 self.loop_depth -= 1;
+                if arith_err {
+                    self.check_errexit(st);
+                }
                 st
             }
             CompoundCommand::Case { word, arms } => {
@@ -477,7 +489,7 @@ impl Shell {
         let mut out = Vec::with_capacity(assigns.len());
         for a in assigns {
             if a.index.is_none() && a.array.is_none() && !a.append {
-                out.push((a.name.clone(), self.expand_string(&a.value)?));
+                out.push((a.name.clone(), self.expand_assignment_string(&a.value)?));
                 continue;
             }
             if let Err(e) = self.apply_bash_assignment(a)? {
@@ -493,25 +505,19 @@ impl Shell {
         if let Some(items) = &a.array {
             let mut values: Vec<(Option<String>, String)> = Vec::new();
             for w in items {
-                // `[key]=value` inside an array literal.
-                if let Some(WordPart::Literal(first)) = w.parts.first() {
-                    if let (true, Some(close)) = (first.starts_with('['), first.find("]=")) {
-                        let key_word = Word { parts: vec![WordPart::Literal(first[1..close].to_string())], span: w.span };
-                        let key = if self.is_assoc(&a.name) {
-                            self.expand_string(&key_word)?
-                        } else {
-                            let t = self.expand_string(&key_word)?;
-                            crate::arith::eval(self, &t).map_err(ExpandError)?.to_string()
-                        };
-                        let mut parts = Vec::new();
-                        if close + 2 < first.len() {
-                            parts.push(WordPart::Literal(first[close + 2..].to_string()));
-                        }
-                        parts.extend(w.parts[1..].iter().cloned());
-                        let value = self.expand_string(&Word { parts, span: w.span })?;
-                        values.push((Some(key), value));
-                        continue;
-                    }
+                // `[key]=value` inside an array literal (key may contain
+                // quotes or expansions like `["a b"]=1` or `[$k]=1`).
+                if let Some((key_parts, val_parts)) = split_array_keyed_item(&w.parts) {
+                    let key_word = Word { parts: key_parts, span: w.span };
+                    let key = if self.is_assoc(&a.name) {
+                        self.expand_string(&key_word)?
+                    } else {
+                        let t = self.expand_string(&key_word)?;
+                        crate::arith::eval(self, &t).map_err(ExpandError)?.to_string()
+                    };
+                    let value = self.expand_assignment_string(&Word { parts: val_parts, span: w.span })?;
+                    values.push((Some(key), value));
+                    continue;
                 }
                 for f in self.expand_words(std::slice::from_ref(w))? {
                     values.push((None, f));
@@ -519,7 +525,7 @@ impl Shell {
             }
             return Ok(self.set_array(&a.name, values, a.append).map_err(|e| e.0));
         }
-        let value = self.expand_string(&a.value)?;
+        let value = self.expand_assignment_string(&a.value)?;
         if let Some(idx) = &a.index {
             let text = self.expand_string(idx)?;
             let key = if self.is_assoc(&a.name) { text } else { crate::arith::eval(self, &text).map_err(ExpandError)?.to_string() };
@@ -540,13 +546,31 @@ impl Shell {
     }
 
     /// `local a=(1 2)`: array values given to declaration builtins.
-    fn apply_decl_assignments(&mut self, sc: &SimpleCommand) {
-        for a in &sc.decl_assignments {
+    /// `was_ro` tracks which names were already readonly *before* the builtin
+    /// ran, so `local -r a=(1 2)` can initialize `a` before locking it.
+    fn apply_decl_assignments(&mut self, sc: &SimpleCommand, was_ro: &[bool], builtin_ok: bool) {
+        for (i, a) in sc.decl_assignments.iter().enumerate() {
+            let newly_ro = builtin_ok
+                && !was_ro.get(i).copied().unwrap_or(false)
+                && self.var(&a.name).is_some_and(|v| v.readonly);
+            if newly_ro {
+                self.clear_readonly(&a.name);
+            }
             match self.apply_bash_assignment(a) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) | Err(ExpandError(e)) => self.error(&e),
             }
+            if newly_ro {
+                self.set_readonly(&a.name);
+            }
         }
+    }
+
+    fn decl_readonly_snapshot(&self, sc: &SimpleCommand) -> Vec<bool> {
+        sc.decl_assignments
+            .iter()
+            .map(|a| self.var(&a.name).is_some_and(|v| v.readonly))
+            .collect()
     }
 
     fn trace(&self, assigns: &[(String, String)], words: &[String]) {
@@ -569,33 +593,53 @@ impl Shell {
             Ok(w) => w,
             Err(e) => return self.expansion_failed(e),
         };
-        let assigns = match self.expand_assignments(&sc.assignments) {
-            Ok(a) => a,
-            Err(e) => return self.expansion_failed(e),
-        };
-        self.trace(&assigns, &words);
-
         if words.is_empty() {
+            // Pure assignment / redirection command: expand and apply each
+            // assignment sequentially so `a=1 b=$a` sets `b=1`.
+            let mut traced = Vec::with_capacity(sc.assignments.len());
+            for a in &sc.assignments {
+                if a.index.is_none() && a.array.is_none() && !a.append {
+                    let val = match self.expand_assignment_string(&a.value) {
+                        Ok(v) => v,
+                        Err(e) => return self.expansion_failed(e),
+                    };
+                    traced.push((a.name.clone(), val.clone()));
+                    if let Err(e) = self.set_var(&a.name, &val) {
+                        self.error(&e.0);
+                        return self.special_failure(1);
+                    }
+                } else {
+                    match self.apply_bash_assignment(a) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            self.error(&e);
+                            return self.special_failure(1);
+                        }
+                        Err(e) => return self.expansion_failed(e),
+                    }
+                }
+            }
+            self.trace(&traced, &words);
             // Redirections still happen (`> file` creates it), but they
             // only last for this empty command.
             let saved = match self.apply_redirects(&sc.redirects) {
                 Ok(s) => s,
                 Err(e) => {
                     self.error(&e);
+                    self.check_errexit(1);
                     return 1;
                 }
             };
             self.restore_fds(saved);
-            for (k, v) in &assigns {
-                if let Err(e) = self.set_var(k, v) {
-                    self.error(&e.0);
-                    return self.special_failure(1);
-                }
-            }
             let st = self.cmdsub_status.unwrap_or(0);
             self.check_errexit(st);
             return st;
         }
+        let assigns = match self.expand_assignments(&sc.assignments) {
+            Ok(a) => a,
+            Err(e) => return self.expansion_failed(e),
+        };
+        self.trace(&assigns, &words);
 
         let name = words[0].clone();
         let builtin = self.builtin(&name);
@@ -614,10 +658,11 @@ impl Shell {
                     return self.special_failure(1);
                 }
             };
+            let was_ro = self.decl_readonly_snapshot(sc);
             let st = (b.run)(self, &words);
-            self.apply_decl_assignments(sc);
+            self.apply_decl_assignments(sc, &was_ro, st == 0);
             // `exec` with only redirections changes the shell's own fds.
-            if name == "exec" && words.len() == 1 {
+            if name == "exec" && (words.len() == 1 || (words.len() == 2 && words[1] == "--")) {
                 saved.forget();
             } else {
                 self.restore_fds(saved);
@@ -645,11 +690,12 @@ impl Shell {
         }
 
         if let Some(b) = builtin {
-            let saved_vars = self.temp_assign(&assigns, false);
+            let saved_vars = self.temp_assign(&assigns, true);
             let st = match self.apply_redirects(&sc.redirects) {
                 Ok(saved) => {
+                    let was_ro = self.decl_readonly_snapshot(sc);
                     let st = (b.run)(self, &words);
-                    self.apply_decl_assignments(sc);
+                    self.apply_decl_assignments(sc, &was_ro, st == 0);
                     self.restore_fds(saved);
                     st
                 }
@@ -763,6 +809,59 @@ impl Shell {
         }
         self.fork_foreground(|sh| sh.exec_external(words, &[], &[]))
     }
+}
+
+/// Splits `[key]=value` in an array literal into `(key_parts, value_parts)`
+/// even when `key` contains quoted text or parameter expansions (`["a b"]=1`,
+/// `[$k]=1`).
+fn split_array_keyed_item(parts: &[WordPart]) -> Option<(Vec<WordPart>, Vec<WordPart>)> {
+    let WordPart::Literal(first) = parts.first()? else { return None };
+    if !first.starts_with('[') {
+        return None;
+    }
+    let mut key_parts = Vec::new();
+    let mut depth = 0usize;
+    for (pi, part) in parts.iter().enumerate() {
+        let start_in_part = if pi == 0 {
+            depth = 1;
+            1
+        } else {
+            0
+        };
+        match part {
+            WordPart::Literal(s) => {
+                let bytes = s.as_bytes();
+                let mut i = start_in_part;
+                while i < bytes.len() {
+                    if bytes[i] == b'[' {
+                        depth += 1;
+                    } else if bytes[i] == b']' {
+                        depth -= 1;
+                        if depth == 0 {
+                            if bytes.get(i + 1) == Some(&b'=') {
+                                if i > start_in_part {
+                                    key_parts.push(WordPart::Literal(s[start_in_part..i].to_string()));
+                                }
+                                let mut val_parts = Vec::new();
+                                if i + 2 < s.len() {
+                                    val_parts.push(WordPart::Literal(s[i + 2..].to_string()));
+                                }
+                                val_parts.extend(parts[pi + 1..].iter().cloned());
+                                return Some((key_parts, val_parts));
+                            }
+                            return None;
+                        }
+                    }
+                    i += 1;
+                }
+                if start_in_part < s.len() {
+                    key_parts.push(WordPart::Literal(s[start_in_part..].to_string()));
+                }
+            }
+            other => key_parts.push(other.clone()),
+        }
+    }
+    None
 }
 
 fn quote_for_trace(s: &str) -> String {

@@ -391,6 +391,7 @@ fn print_spec(name: &str, s: &CompSpec) -> String {
     parts.push(match name {
         "_default" => "-D".to_string(),
         "_empty" => "-E".to_string(),
+        "_initial" => "-I".to_string(),
         n => n.to_string(),
     });
     parts.join(" ")
@@ -413,6 +414,9 @@ pub fn complete(sh: &mut Shell, args: &[String]) -> i32 {
     }
     if flags.contains(&'E') {
         names.push("_empty".into());
+    }
+    if flags.contains(&'I') {
+        names.push("_initial".into());
     }
     if flags.contains(&'r') {
         if names.is_empty() {

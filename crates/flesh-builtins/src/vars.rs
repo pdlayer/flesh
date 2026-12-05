@@ -8,12 +8,33 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 fn assign_args(sh: &mut Shell, args: &[String], mark: fn(&mut Shell, &str), prefix: &str, show: fn(&flesh_exec::Var) -> bool) -> i32 {
-    let rest: Vec<&String> = args[1..].iter().filter(|a| a.as_str() != "-p" && a.as_str() != "--").collect();
+    let mut i = 1;
+    let mut unexport = false;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "-p" {
+            i += 1;
+            continue;
+        }
+        if prefix == "export" && a == "-n" {
+            unexport = true;
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let rest = &args[i..];
     if rest.is_empty() {
         let mut out = String::new();
         for (k, v) in sh.vars_sorted() {
             if show(v) {
-                out.push_str(&format!("{} {}={}\n", prefix, k, shell_quote(&v.value)));
+                match &v.value {
+                    Some(val) => out.push_str(&format!("{} {}={}\n", prefix, k, shell_quote(val))),
+                    None => out.push_str(&format!("{} {}\n", prefix, k)),
+                }
             }
         }
         sh.out(&out);
@@ -37,7 +58,11 @@ fn assign_args(sh: &mut Shell, args: &[String], mark: fn(&mut Shell, &str), pref
                 continue;
             }
         }
-        mark(sh, name);
+        if unexport {
+            sh.unexport_var(name);
+        } else {
+            mark(sh, name);
+        }
     }
     st
 }
@@ -82,8 +107,22 @@ pub fn unset(sh: &mut Shell, args: &[String]) -> i32 {
                 let _ = sh.unset_var(name);
                 continue;
             }
-            let key = if sh.is_assoc(name) { key.to_string() } else { flesh_exec::parse_number(key).map(|v| v.to_string()).unwrap_or_else(|| key.to_string()) };
+            let key = if sh.is_assoc(name) {
+                key.to_string()
+            } else {
+                match flesh_exec::eval_arith(sh, key) {
+                    Ok(v) => v.to_string(),
+                    Err(e) => {
+                        sh.error(&format!("unset: {}: {}", n, e));
+                        st = 1;
+                        continue;
+                    }
+                }
+            };
             sh.unset_element(name, &key);
+        } else if !flesh_syntax::is_name(n) {
+            sh.error(&format!("unset: {}: bad variable name", n));
+            st = 1;
         } else if let Err(e) = sh.unset_scoped(n) {
             sh.error(&format!("unset: {}", e.0));
             st = 1;
@@ -110,7 +149,9 @@ pub fn set(sh: &mut Shell, args: &[String]) -> i32 {
     if args.len() == 1 {
         let mut out = String::new();
         for (k, v) in sh.vars_sorted() {
-            out.push_str(&format!("{}={}\n", k, shell_quote(&v.value)));
+            if let Some(val) = &v.value {
+                out.push_str(&format!("{}={}\n", k, shell_quote(val)));
+            }
         }
         sh.out(&out);
         return 0;
@@ -132,11 +173,14 @@ pub fn set(sh: &mut Shell, args: &[String]) -> i32 {
             }
         };
         if body.is_empty() {
-            // A lone `-` ends options and turns off -x and -v (historical).
+            // A lone `-` ends options and turns off -x and -v (historical);
+            // positional parameters are only replaced when operands follow.
             if on {
                 sh.opts.xtrace = false;
                 sh.opts.verbose = false;
-                new_positional = Some(args[i + 1..].to_vec());
+                if i + 1 < args.len() {
+                    new_positional = Some(args[i + 1..].to_vec());
+                }
                 break;
             }
             i += 1;

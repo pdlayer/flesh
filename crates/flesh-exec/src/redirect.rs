@@ -68,8 +68,8 @@ impl Shell {
         });
         let text = self.expand_string(&r.target).map_err(|e| e.0)?;
         let src = match r.op {
-            RedirOp::HereDoc => heredoc_fd(&text)?,
-            RedirOp::HereString => heredoc_fd(&format!("{}\n", text))?,
+            RedirOp::HereDoc => heredoc_fd(&text, &mut self.procsubst_pids)?,
+            RedirOp::HereString => heredoc_fd(&format!("{}\n", text), &mut self.procsubst_pids)?,
             RedirOp::DupInput | RedirOp::DupOutput => {
                 if text == "-" {
                     Self::save(saved, fd);
@@ -114,7 +114,7 @@ impl Shell {
     }
 }
 
-fn heredoc_fd(text: &str) -> Result<i32, String> {
+fn heredoc_fd(text: &str, pids: &mut Vec<i32>) -> Result<i32, String> {
     let raw = crate::bytes::encode(text);
     let (r, w) = sys::pipe().map_err(|e| sys::strerror(&e))?;
     if raw.len() <= PIPE_SAFE {
@@ -128,8 +128,9 @@ fn heredoc_fd(text: &str) -> Result<i32, String> {
             let _ = sys::write_all(w, &raw);
             sys::exit(0);
         }
-        Ok(_) => {
+        Ok(pid) => {
             sys::close(w);
+            pids.push(pid);
             Ok(r)
         }
         Err(e) => {

@@ -53,6 +53,9 @@ pub struct Parser {
     // Last position whose line is known, so line numbers cost no rescan of
     // the whole script for every command.
     line_cache: (usize, usize),
+    // True while parsing inside `"..."` (so `'` inside `"${x:-don't}"` is
+    // literal and `\"` inside double-quoted backticks is unescaped).
+    in_dquote: bool,
 }
 
 /// bash syntax the parser accepts, switched on with `set -o` options.
@@ -99,6 +102,7 @@ impl Parser {
             tokens: None,
             features: Features::default(),
             line_cache: (0, 1),
+            in_dquote: false,
         }
     }
 
@@ -154,20 +158,54 @@ impl Parser {
         p
     }
 
-    /// Reads raw text up to the `))` that closes an arithmetic expression,
-    /// with the cursor just after the opening `((`.
-    fn read_arith_text(&mut self) -> Result<String> {
+    /// Scans from `self.pos` (just after opening `((`) to the closing `))`,
+    /// respecting quotes, escapes and nested parentheses.
+    /// Returns `Ok(Some(text))` if `))` was found, `Ok(None)` if a single `)`
+    /// closed the first `(` (meaning it's a nested subshell, not arithmetic),
+    /// or `Err` on EOF.
+    fn try_read_arith_text(&mut self) -> Result<Option<String>> {
         let begin = self.pos;
         let mut depth = 0usize;
         loop {
             match self.peek() {
                 None => return self.err("unterminated arithmetic expression"),
+                Some('\\') => {
+                    self.pos += 1;
+                    if self.peek().is_some() {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                Some('\'') => {
+                    self.pos += 1;
+                    while self.peek().is_some_and(|c| c != '\'') {
+                        self.pos += 1;
+                    }
+                    if self.peek() == Some('\'') {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                Some('"') => {
+                    self.pos += 1;
+                    while let Some(c) = self.peek() {
+                        if c == '\\' {
+                            self.pos += 2;
+                        } else if c == '"' {
+                            self.pos += 1;
+                            break;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    continue;
+                }
                 Some('(') => depth += 1,
                 Some(')') if depth == 0 => {
                     if self.peek_at(1) == Some(')') {
                         break;
                     }
-                    return self.err("unterminated arithmetic expression");
+                    return Ok(None);
                 }
                 Some(')') => depth -= 1,
                 _ => {}
@@ -177,7 +215,16 @@ impl Parser {
         let text: String = self.s[begin..self.pos].iter().collect();
         self.mark(begin.saturating_sub(2), self.pos + 2, TokenKind::Substitution);
         self.pos += 2;
-        Ok(text)
+        Ok(Some(text))
+    }
+
+    /// Reads raw text up to the `))` that closes an arithmetic expression,
+    /// with the cursor just after the opening `((`.
+    fn read_arith_text(&mut self) -> Result<String> {
+        match self.try_read_arith_text()? {
+            Some(t) => Ok(t),
+            None => self.err("unterminated arithmetic expression"),
+        }
     }
 
     fn arith_word(&self, text: &str) -> Result<Word> {
@@ -192,12 +239,6 @@ impl Parser {
         let mut sub = self.sub_parser(text);
         let w = sub.parse_word_until(|_| false, true)?;
         Ok(Word { parts: w.parts, span: Span::default() })
-    }
-
-    fn parse_arith_command(&mut self) -> Result<CompoundCommand> {
-        self.pos += 2;
-        let text = self.read_arith_text()?;
-        Ok(CompoundCommand::Arith(self.arith_word(&text)?))
     }
 
     fn parse_arith_for(&mut self) -> Result<CompoundCommand> {
@@ -237,9 +278,19 @@ impl Parser {
         })
     }
 
+    fn skip_cond_blanks(&mut self) {
+        loop {
+            match self.peek() {
+                Some(' ') | Some('\t') => self.pos += 1,
+                Some('\\') if self.peek_at(1) == Some('\n') => self.pos += 2,
+                _ => return,
+            }
+        }
+    }
+
     fn skip_cond_space(&mut self) {
         loop {
-            self.skip_blanks();
+            self.skip_cond_blanks();
             if self.peek() == Some('\n') {
                 self.newline();
             } else {
@@ -291,11 +342,26 @@ impl Parser {
         }
     }
 
+    fn at_cond_binary_op(&self) -> bool {
+        const BINARY: &[&str] =
+            &["==", "!=", "=~", "=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
+        self.starts_with("<") || self.starts_with(">") || BINARY.iter().any(|op| self.word_at(op))
+    }
+
     fn cond_not(&mut self) -> Result<CondExpr> {
         self.skip_cond_space();
         if self.word_at("!") {
+            let save = self.pos;
+            let tok_len = self.tokens.as_ref().map(|t| t.len());
             self.consume(1, TokenKind::Operator);
-            return Ok(CondExpr::Not(Box::new(self.cond_not()?)));
+            self.skip_cond_space();
+            if !self.at_cond_binary_op() && !self.word_at("]]") && !self.starts_with("&&") && !self.starts_with("||") && self.peek() != Some(')') {
+                return Ok(CondExpr::Not(Box::new(self.cond_not()?)));
+            }
+            self.pos = save;
+            if let (Some(t), Some(n)) = (self.tokens.as_mut(), tok_len) {
+                t.truncate(n);
+            }
         }
         self.cond_primary()
     }
@@ -317,12 +383,53 @@ impl Parser {
         self.skip_cond_space();
         let start = self.pos;
         let mut depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut in_bracket = false;
+        let mut bracket_start = 0usize;
         while let Some(c) = self.peek() {
+            if in_bracket {
+                match c {
+                    '\\' => {
+                        self.pos += 2;
+                        continue;
+                    }
+                    '[' if matches!(self.peek_at(1), Some(':' | '.' | '=')) => {
+                        let delim = self.peek_at(1).unwrap();
+                        self.pos += 2;
+                        while let Some(x) = self.peek() {
+                            if x == delim && self.peek_at(1) == Some(']') {
+                                self.pos += 2;
+                                break;
+                            }
+                            self.pos += 1;
+                        }
+                        continue;
+                    }
+                    ']' if self.pos > bracket_start
+                        && !(self.pos == bracket_start + 1 && matches!(self.s.get(bracket_start), Some('^' | '!'))) =>
+                    {
+                        in_bracket = false;
+                    }
+                    _ => {}
+                }
+                self.pos += 1;
+                continue;
+            }
             match c {
-                ' ' | '\t' | '\n' if depth == 0 => break,
+                ' ' | '\t' | '\n' if depth == 0 && brace_depth == 0 => break,
                 '(' => depth += 1,
-                ')' if depth == 0 => break,
-                ')' => depth -= 1,
+                ')' if depth == 0 && brace_depth == 0 => break,
+                ')' if depth > 0 => depth -= 1,
+                '[' => {
+                    in_bracket = true;
+                    bracket_start = self.pos + 1;
+                }
+                '$' if self.peek_at(1) == Some('{') => {
+                    brace_depth += 1;
+                    self.pos += 2;
+                    continue;
+                }
+                '}' if brace_depth > 0 => brace_depth -= 1,
                 '\\' => self.pos += 1,
                 '\'' | '"' => {
                     self.pos += 1;
@@ -367,16 +474,25 @@ impl Parser {
         ];
         if let Some(op) = UNARY.iter().find(|op| self.word_at(op)) {
             let save = self.pos;
+            let tok_len = self.tokens.as_ref().map(|t| t.len());
             self.consume(2, TokenKind::Operator);
             self.skip_cond_space();
-            if !(self.word_at("]]") || self.starts_with("&&") || self.starts_with("||") || self.peek() == Some(')')) {
+            if !(self.at_cond_binary_op()
+                || self.word_at("]]")
+                || self.starts_with("&&")
+                || self.starts_with("||")
+                || self.peek() == Some(')'))
+            {
                 let w = self.cond_word()?;
                 return Ok(CondExpr::Unary(op.to_string(), w));
             }
             self.pos = save;
+            if let (Some(t), Some(n)) = (self.tokens.as_mut(), tok_len) {
+                t.truncate(n);
+            }
         }
         let left = self.cond_word()?;
-        self.skip_blanks();
+        self.skip_cond_blanks();
         const BINARY: &[&str] =
             &["==", "!=", "=~", "=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
         if self.starts_with("<") || self.starts_with(">") {
@@ -391,6 +507,59 @@ impl Parser {
             return Ok(CondExpr::Binary(left, op.to_string(), right));
         }
         Ok(CondExpr::Word(left))
+    }
+
+    /// Scans from `open` (pointing at `[`) to its matching `]`, respecting
+    /// quotes, escapes and nested brackets.
+    fn scan_bracket_end(&self, open: usize, stop_at_newline: bool) -> Option<usize> {
+        let mut p = open;
+        let mut depth = 0usize;
+        while let Some(&c) = self.s.get(p) {
+            if stop_at_newline && c == '\n' {
+                return None;
+            }
+            match c {
+                '\\' => {
+                    p += 2;
+                    continue;
+                }
+                '\'' => {
+                    p += 1;
+                    while self.s.get(p).is_some_and(|&x| x != '\'') {
+                        p += 1;
+                    }
+                    if self.s.get(p) != Some(&'\'') {
+                        return None;
+                    }
+                }
+                '"' => {
+                    p += 1;
+                    while let Some(&x) = self.s.get(p) {
+                        if x == '\\' {
+                            p += 2;
+                            continue;
+                        }
+                        if x == '"' {
+                            break;
+                        }
+                        p += 1;
+                    }
+                    if self.s.get(p) != Some(&'"') {
+                        return None;
+                    }
+                }
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(p);
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        None
     }
 
     /// Recognises `name=`, `name+=`, `name[sub]=` at the cursor (bash forms
@@ -411,24 +580,12 @@ impl Parser {
         }
         let mut index_text = None;
         if self.s.get(p) == Some(&'[') {
-            let mut depth = 0;
             let open = p;
-            loop {
-                match self.s.get(p) {
-                    None | Some('\n') => return Ok(None),
-                    Some('[') => depth += 1,
-                    Some(']') => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                p += 1;
-            }
-            index_text = Some(self.s[open + 1..p].iter().collect::<String>());
-            p += 1;
+            let Some(close) = self.scan_bracket_end(open, true) else {
+                return Ok(None);
+            };
+            index_text = Some(self.s[open + 1..close].iter().collect::<String>());
+            p = close + 1;
         }
         let append = self.s.get(p) == Some(&'+');
         if append {
@@ -750,12 +907,12 @@ impl Parser {
 
     fn parse_pipeline(&mut self) -> Result<Pipeline> {
         self.skip_blanks();
-        let negated = if self.word_at("!") {
+        let mut negated = false;
+        while self.word_at("!") {
             self.consume(1, TokenKind::Keyword);
-            true
-        } else {
-            false
-        };
+            negated = !negated;
+            self.skip_blanks();
+        }
         let mut commands = vec![self.parse_command()?];
         let mut pipe_stderr = Vec::new();
         loop {
@@ -784,9 +941,23 @@ impl Parser {
         match self.peek() {
             None => return self.err("unexpected end of file"),
             Some('(') if self.features.arithfor && self.peek_at(1) == Some('(') => {
-                let c = self.parse_arith_command()?;
+                let save = self.pos;
+                let tok_len = self.tokens.as_ref().map(|t| t.len());
+                self.pos += 2;
+                if let Some(text) = self.try_read_arith_text()? {
+                    let c = CompoundCommand::Arith(self.arith_word(&text)?);
+                    let redirects = self.parse_redirects()?;
+                    return Ok(Command::Compound(c, redirects));
+                }
+                self.pos = save;
+                if let (Some(t), Some(n)) = (self.tokens.as_mut(), tok_len) {
+                    t.truncate(n);
+                }
+                self.consume(1, TokenKind::Operator);
+                let body = self.parse_list(&[")"], false)?;
+                self.consume(1, TokenKind::Operator);
                 let redirects = self.parse_redirects()?;
-                return Ok(Command::Compound(c, redirects));
+                return Ok(Command::Compound(CompoundCommand::Subshell(body), redirects));
             }
             Some('(') => {
                 self.consume(1, TokenKind::Operator);
@@ -1090,12 +1261,14 @@ impl Parser {
                         let text: String = self.s[span.start..span.end].iter().collect();
                         let mut sub = self.sub_parser(&text);
                         let w = sub.parse_word_until(|_| false, true)?;
-                        // As in bash, `local x=$v` neither splits nor globs
-                        // the value: expansions behave as if quoted.
+                        // As in bash, `local x=$v` and `local x=*` neither
+                        // split nor glob the value: literals and expansions
+                        // behave as if quoted.
                         let parts = w
                             .parts
                             .into_iter()
                             .map(|p| match p {
+                                WordPart::Literal(s) => WordPart::Quoted(s),
                                 WordPart::Param(_) | WordPart::CommandSubst(_) | WordPart::Arith(_) => WordPart::DoubleQuoted(vec![p]),
                                 other => other,
                             })
@@ -1183,7 +1356,7 @@ impl Parser {
         let kind = if op == RedirOp::HereDoc { TokenKind::String } else { TokenKind::Argument };
         self.mark(word.span.start, word.span.end, kind);
         let target = if op == RedirOp::HereDoc {
-            let (delim, quoted) = heredoc_delimiter(&word);
+            let (delim, quoted) = heredoc_delimiter_raw(&self.s[word.span.start..word.span.end]);
             self.read_heredoc(&delim, text == "<<-", quoted)?
         } else {
             word
@@ -1200,7 +1373,20 @@ impl Parser {
         let (nl, mut p) = match self.heredoc_jump {
             Some(j) => j,
             None => {
-                let nl = (self.pos..self.s.len()).find(|&i| self.s[i] == '\n').ok_or_else(|| incomplete(self.s.len()))?;
+                let mut i = self.pos;
+                let nl = loop {
+                    if i >= self.s.len() {
+                        return Err(incomplete(self.s.len()));
+                    }
+                    if self.s[i] == '\\' && self.s.get(i + 1) == Some(&'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if self.s[i] == '\n' {
+                        break i;
+                    }
+                    i += 1;
+                };
                 (nl, nl + 1)
             }
         };
@@ -1232,7 +1418,7 @@ impl Parser {
         let parts = if quoted {
             vec![WordPart::Quoted(body)]
         } else {
-            let mut sub = Parser::new(&body);
+            let mut sub = self.sub_parser(&body);
             vec![WordPart::DoubleQuoted(sub.parse_dq_parts(true)?)]
         };
         Ok(Word { parts, span: Span::default() })
@@ -1249,6 +1435,8 @@ impl Parser {
         // Depth inside an extended glob group, where blanks, `|`, `(` and
         // `)` belong to the word.
         let mut xdepth = 0usize;
+        let mut in_bracket = false;
+        let mut bracket_start = 0usize;
         fn flush(lit: &mut String, parts: &mut Vec<WordPart>) {
             if !lit.is_empty() {
                 parts.push(WordPart::Literal(std::mem::take(lit)));
@@ -1266,6 +1454,41 @@ impl Parser {
                 parts.push(WordPart::ProcSubst { output: c == '>', prog });
                 continue;
             }
+            if xdepth > 0 && in_bracket {
+                match c {
+                    '\n' => return self.err("unterminated extended pattern"),
+                    '[' if matches!(self.peek_at(1), Some(':' | '.' | '=')) => {
+                        let delim = self.peek_at(1).unwrap();
+                        lit.push('[');
+                        lit.push(delim);
+                        self.pos += 2;
+                        while let Some(x) = self.peek() {
+                            lit.push(x);
+                            self.pos += 1;
+                            if x == delim && self.peek() == Some(']') {
+                                lit.push(']');
+                                self.pos += 1;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    ']' if self.pos > bracket_start
+                        && !(self.pos == bracket_start + 1 && matches!(self.s.get(bracket_start), Some('!' | '^'))) =>
+                    {
+                        in_bracket = false;
+                        lit.push(c);
+                        self.pos += 1;
+                        continue;
+                    }
+                    '(' | ')' | '|' | ' ' | '\t' | '<' | '>' | ';' | '&' => {
+                        lit.push(c);
+                        self.pos += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if self.features.extglob && matches!(c, '?' | '*' | '+' | '@' | '!') && self.peek_at(1) == Some('(') {
                 lit.push(c);
                 lit.push('(');
@@ -1275,6 +1498,13 @@ impl Parser {
             }
             if xdepth > 0 {
                 match c {
+                    '[' => {
+                        in_bracket = true;
+                        bracket_start = self.pos + 1;
+                        lit.push(c);
+                        self.pos += 1;
+                        continue;
+                    }
                     '(' | ')' | '|' | ' ' | '\t' | '<' | '>' | ';' | '&' => {
                         if c == '(' {
                             xdepth += 1;
@@ -1304,7 +1534,7 @@ impl Parser {
                         self.pos += 1;
                     }
                 },
-                '\'' => {
+                '\'' if !self.in_dquote => {
                     flush(&mut lit, &mut parts);
                     let open = self.pos;
                     self.pos += 1;
@@ -1393,6 +1623,16 @@ impl Parser {
     /// Contents of a double-quoted string, or of an unquoted here-document
     /// body, which follows the same rules except that `"` is ordinary text.
     fn parse_dq_parts(&mut self, heredoc: bool) -> Result<Vec<WordPart>> {
+        let saved_dq = self.in_dquote;
+        if !heredoc {
+            self.in_dquote = true;
+        }
+        let res = self.parse_dq_parts_inner(heredoc);
+        self.in_dquote = saved_dq;
+        res
+    }
+
+    fn parse_dq_parts_inner(&mut self, heredoc: bool) -> Result<Vec<WordPart>> {
         let mut parts = Vec::new();
         let mut lit = String::new();
         loop {
@@ -1476,33 +1716,36 @@ impl Parser {
     fn parse_dollar_inner(&mut self) -> Result<Option<WordPart>> {
         match self.peek_at(1) {
             Some('(') if self.peek_at(2) == Some('(') => {
+                let save = self.pos;
+                let tok_len = self.tokens.as_ref().map(|t| t.len());
                 self.pos += 3;
                 let begin = self.pos;
-                let mut depth = 0usize;
-                loop {
-                    match self.peek() {
-                        None => return self.err("unterminated arithmetic expansion"),
-                        Some('(') => depth += 1,
-                        Some(')') if depth == 0 => {
-                            if self.peek_at(1) == Some(')') {
-                                break;
-                            }
-                            return self.err("unterminated arithmetic expansion");
-                        }
-                        Some(')') => depth -= 1,
-                        _ => {}
-                    }
-                    self.pos += 1;
+                if let Some(text) = self.try_read_arith_text()? {
+                    let mut sub = self.sub_parser(&text);
+                    let parts = sub.parse_dq_parts(true)?;
+                    return Ok(Some(WordPart::Arith(Word { parts, span: Span { start: begin, end: self.pos } })));
                 }
-                let text: String = self.s[begin..self.pos].iter().collect();
+                // Single `)` closed the first `(` — this is `$((subshell) ...)`.
+                self.pos = save;
+                if let (Some(t), Some(n)) = (self.tokens.as_mut(), tok_len) {
+                    t.truncate(n);
+                }
                 self.pos += 2;
-                let mut sub = Parser::new(&text);
-                let parts = sub.parse_dq_parts(true)?;
-                Ok(Some(WordPart::Arith(Word { parts, span: Span { start: begin, end: self.pos } })))
+                let saved_dq = self.in_dquote;
+                self.in_dquote = false;
+                let prog = self.parse_list(&[")"], true);
+                self.in_dquote = saved_dq;
+                let prog = prog?;
+                self.pos += 1;
+                Ok(Some(WordPart::CommandSubst(prog)))
             }
             Some('(') => {
                 self.pos += 2;
-                let prog = self.parse_list(&[")"], true)?;
+                let saved_dq = self.in_dquote;
+                self.in_dquote = false;
+                let prog = self.parse_list(&[")"], true);
+                self.in_dquote = saved_dq;
+                let prog = prog?;
                 self.pos += 1;
                 Ok(Some(WordPart::CommandSubst(prog)))
             }
@@ -1549,23 +1792,11 @@ impl Parser {
     /// `[...]` after a parameter name, with the cursor on `[`.
     fn parse_subscript(&mut self) -> Result<Word> {
         let open = self.pos;
-        let mut depth = 0;
-        loop {
-            match self.peek() {
-                None => return self.err("unterminated subscript"),
-                Some('[') => depth += 1,
-                Some(']') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            self.pos += 1;
-        }
-        let text: String = self.s[open + 1..self.pos].iter().collect();
-        self.pos += 1;
+        let Some(close) = self.scan_bracket_end(open, false) else {
+            return self.err("unterminated subscript");
+        };
+        let text: String = self.s[open + 1..close].iter().collect();
+        self.pos = close + 1;
         if text == "@" || text == "*" {
             return Ok(Word { parts: vec![WordPart::Literal(text)], span: Span::default() });
         }
@@ -1738,7 +1969,7 @@ impl Parser {
                     self.pos += 1;
                     break;
                 }
-                Some('\\') if matches!(self.peek_at(1), Some('$' | '`' | '\\')) => {
+                Some('\\') if matches!(self.peek_at(1), Some('$' | '`' | '\\')) || (self.in_dquote && self.peek_at(1) == Some('"')) => {
                     text.push(self.peek_at(1).unwrap());
                     self.pos += 2;
                 }
@@ -1769,32 +2000,63 @@ fn split_assignment(w: &Word) -> Option<Assignment> {
     Some(Assignment::scalar(name.to_string(), Word { parts, span: w.span }))
 }
 
-/// The delimiter text after quote removal, and whether any part was quoted
-/// (which turns off expansion inside the body).
-fn heredoc_delimiter(w: &Word) -> (String, bool) {
-    fn collect(parts: &[WordPart], out: &mut String, quoted: &mut bool) {
-        for p in parts {
-            match p {
-                WordPart::Literal(s) => out.push_str(s),
-                WordPart::Quoted(s) => {
-                    *quoted = true;
-                    out.push_str(s);
+/// The delimiter text after quote removal on the raw delimiter token, and
+/// whether any part was quoted (which turns off expansion inside the body).
+fn heredoc_delimiter_raw(chars: &[char]) -> (String, bool) {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 < chars.len() {
+                    if chars[i + 1] == '\n' {
+                        i += 2;
+                        continue;
+                    }
+                    quoted = true;
+                    out.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    out.push('\\');
+                    i += 1;
                 }
-                WordPart::DoubleQuoted(inner) => {
-                    *quoted = true;
-                    collect(inner, out, quoted);
+            }
+            '\'' => {
+                quoted = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    out.push(chars[i]);
+                    i += 1;
                 }
-                WordPart::Param(p) => {
-                    out.push('$');
-                    out.push_str(&p.name);
+                if i < chars.len() {
+                    i += 1;
                 }
-                _ => {}
+            }
+            '"' => {
+                quoted = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '`' | '"' | '\\' | '\n') {
+                        if chars[i + 1] != '\n' {
+                            out.push(chars[i + 1]);
+                        }
+                        i += 2;
+                    } else {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
             }
         }
     }
-    let mut out = String::new();
-    let mut quoted = false;
-    collect(&w.parts, &mut out, &mut quoted);
     (out, quoted)
 }
 

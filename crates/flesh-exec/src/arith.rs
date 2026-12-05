@@ -78,14 +78,17 @@ struct Eval<'a> {
     sh: &'a mut Shell,
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
+
+const MAX_ARITH_DEPTH: usize = 32;
 
 pub fn eval(sh: &mut Shell, expr: &str) -> Result<i64, String> {
     let toks = tokenize(expr)?;
     if toks.is_empty() {
         return Ok(0);
     }
-    let mut e = Eval { sh, toks, pos: 0 };
+    let mut e = Eval { sh, toks, pos: 0, depth: 0 };
     let v = e.comma(true)?;
     if e.pos != e.toks.len() {
         return Err("arithmetic syntax error".into());
@@ -106,30 +109,48 @@ impl Eval<'_> {
     }
 
     fn read(&mut self, p: &Place) -> Result<i64, String> {
-        let v = match p {
-            Place::Var(n) => self.sh.get_var(n).unwrap_or_default(),
-            Place::Elem(n, k) => self.sh.array_get(n, k).unwrap_or_default(),
+        let raw = match p {
+            Place::Var(n) => self.sh.get_var(n),
+            Place::Elem(n, k) => self.sh.array_get(n, k),
+        };
+        let v = match raw {
+            Some(v) => v,
+            None => {
+                if self.sh.opts.nounset {
+                    let name = match p {
+                        Place::Var(n) => n.as_str(),
+                        Place::Elem(n, _) => n.as_str(),
+                    };
+                    return Err(format!("{}: unbound variable", name));
+                }
+                return Ok(0);
+            }
         };
         if v.trim().is_empty() {
             return Ok(0);
         }
         match parse_number(&v) {
             Some(n) => Ok(n),
-            // bash evaluates a variable holding an expression; one level is
-            // enough for real scripts and cannot loop forever.
-            None => match tokenize(&v) {
-                Ok(t) if !t.is_empty() => {
-                    let mut sub = Eval { sh: self.sh, toks: t, pos: 0 };
-                    let n = sub.comma(true)?;
-                    // The whole value must be one expression, as in bash:
-                    // `x="a b"; $((x+1))` is an error, not 0.
-                    if sub.pos < sub.toks.len() {
-                        return Err(format!("{}: syntax error in expression", v));
-                    }
-                    Ok(n)
+            // bash evaluates a variable holding an expression; cap recursion
+            // so `a=b; b=a; $((a))` errors instead of overflowing the stack.
+            None => {
+                if self.depth >= MAX_ARITH_DEPTH {
+                    return Err(format!("{}: expression recursion level exceeded", v));
                 }
-                _ => Err(format!("{}: bad number", v)),
-            },
+                match tokenize(&v) {
+                    Ok(t) if !t.is_empty() => {
+                        let mut sub = Eval { sh: self.sh, toks: t, pos: 0, depth: self.depth + 1 };
+                        let n = sub.comma(true)?;
+                        // The whole value must be one expression, as in bash:
+                        // `x="a b"; $((x+1))` is an error, not 0.
+                        if sub.pos < sub.toks.len() {
+                            return Err(format!("{}: syntax error in expression", v));
+                        }
+                        Ok(n)
+                    }
+                    _ => Err(format!("{}: bad number", v)),
+                }
+            }
         }
     }
 
@@ -206,7 +227,7 @@ impl Eval<'_> {
         let c = self.binary(0, live)?;
         if self.peek_op() == Some("?") {
             self.pos += 1;
-            let a = self.assign(live && c != 0)?;
+            let a = self.comma(live && c != 0)?;
             if self.peek_op() != Some(":") {
                 return Err("expected ':'".into());
             }
@@ -257,6 +278,9 @@ impl Eval<'_> {
         if self.peek_op() == Some("**") {
             self.pos += 1;
             let exp = self.power(live)?;
+            if !live {
+                return Ok(0);
+            }
             if exp < 0 {
                 return Err("exponent less than 0".into());
             }
@@ -270,10 +294,11 @@ impl Eval<'_> {
             Some(op @ ("++" | "--")) => {
                 self.pos += 1;
                 let place = self.place(live)?.ok_or("++/-- needs a variable")?;
-                let v = self.read(&place)? + if op == "++" { 1 } else { -1 };
-                if live {
-                    self.write(&place, v)?;
+                if !live {
+                    return Ok(0);
                 }
+                let v = self.read(&place)?.wrapping_add(if op == "++" { 1 } else { -1 });
+                self.write(&place, v)?;
                 Ok(v)
             }
             Some(op @ ("-" | "+" | "!" | "~")) => {
@@ -293,12 +318,19 @@ impl Eval<'_> {
     fn postfix(&mut self, live: bool) -> Result<i64, String> {
         let save = self.pos;
         if let Some(place) = self.place(live)? {
-            let v = self.read(&place)?;
-            if let Some(op @ ("++" | "--")) = self.peek_op() {
-                self.pos += 1;
-                if live {
-                    self.write(&place, v + if op == "++" { 1 } else { -1 })?;
+            let op = match self.peek_op() {
+                Some(op @ ("++" | "--")) => {
+                    self.pos += 1;
+                    Some(op)
                 }
+                _ => None,
+            };
+            if !live {
+                return Ok(0);
+            }
+            let v = self.read(&place)?;
+            if let Some(op) = op {
+                self.write(&place, v.wrapping_add(if op == "++" { 1 } else { -1 }))?;
             }
             return Ok(v);
         }

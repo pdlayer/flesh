@@ -223,18 +223,7 @@ fn ext_match(p: &[char], s: &[char], o: MatchOpts, steps: &mut u64) -> bool {
 }
 
 fn match_bracket_nocase(p: &[char], start: usize, c: char, nocase: bool) -> Option<(bool, usize)> {
-    let r = match_bracket(p, start, c)?;
-    if r.0 || !nocase {
-        return Some(r);
-    }
-    for alt in c.to_lowercase().chain(c.to_uppercase()) {
-        if alt != c {
-            if let Some((true, next)) = match_bracket(p, start, alt) {
-                return Some((true, next));
-            }
-        }
-    }
-    Some(r)
+    match_bracket_impl(p, start, c, nocase)
 }
 
 fn match_from(p: &[char], s: &[char]) -> bool {
@@ -303,11 +292,28 @@ fn match_from(p: &[char], s: &[char]) -> bool {
 /// `p[start] == '['`. Returns None when the bracket is not terminated, in
 /// which case POSIX treats `[` as an ordinary character.
 fn match_bracket(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
+    match_bracket_impl(p, start, c, false)
+}
+
+fn match_bracket_impl(p: &[char], start: usize, c: char, nocase: bool) -> Option<(bool, usize)> {
     let mut i = start + 1;
     let negate = matches!(p.get(i), Some('!') | Some('^'));
     if negate {
         i += 1;
     }
+    let test_char = |pred: &dyn Fn(char) -> bool| -> bool {
+        if pred(c) {
+            return true;
+        }
+        if nocase {
+            for alt in c.to_lowercase().chain(c.to_uppercase()) {
+                if alt != c && pred(alt) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
     let mut matched = false;
     let mut first = true;
     loop {
@@ -321,7 +327,7 @@ fn match_bracket(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
             let rest: String = p[i + 2..].iter().collect();
             if let Some(end) = rest.find(":]") {
                 let class = &rest[..end];
-                if class_matches(class, c) {
+                if test_char(&|x| class_matches(class, x)) {
                     matched = true;
                 }
                 i += 2 + class.chars().count() + 2;
@@ -335,12 +341,12 @@ fn match_bracket(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
             } else {
                 (p[after + 1], after + 2)
             };
-            if lo <= c && c <= hi {
+            if test_char(&|x| lo <= x && x <= hi) {
                 matched = true;
             }
             i = next;
         } else {
-            if lo == c {
+            if test_char(&|x| lo == x) {
                 matched = true;
             }
             i = after;
@@ -435,7 +441,9 @@ pub fn glob_with(pat: &str, opts: GlobOpts) -> Vec<String> {
             if !has_wildcards_with(comp, extglob) {
                 let path = format!("{}{}", base, unescape(comp));
                 if last {
-                    if std::fs::symlink_metadata(crate::bytes::to_path_buf(&path)).is_ok() {
+                    let pb = crate::bytes::to_path_buf(&path);
+                    let ok = if dirs_wanted { pb.is_dir() } else { std::fs::symlink_metadata(&pb).is_ok() };
+                    if ok {
                         next.push(path);
                     }
                 } else if crate::bytes::to_path_buf(&path).is_dir() {

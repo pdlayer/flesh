@@ -4,18 +4,24 @@ use crate::usage;
 
 /// Resolves `.` and `..` textually, the way `cd` without -P does: going
 /// up from a symlinked directory returns to where the user came from.
-fn normalize(path: &str) -> String {
+/// Returns `None` if a component before `..` does not name an existing
+/// directory (so `cd nonexistent/..` fails as POSIX requires).
+fn normalize_checked(path: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for c in path.split('/') {
         match c {
             "" | "." => {}
             ".." => {
+                let cur = format!("/{}", parts.join("/"));
+                if !std::fs::metadata(flesh_exec::bytes::to_path_buf(&cur)).is_ok_and(|m| m.is_dir()) {
+                    return None;
+                }
                 parts.pop();
             }
             c => parts.push(c),
         }
     }
-    format!("/{}", parts.join("/"))
+    Some(format!("/{}", parts.join("/")))
 }
 
 pub fn cd(sh: &mut Shell, args: &[String]) -> i32 {
@@ -48,25 +54,43 @@ pub fn cd(sh: &mut Shell, args: &[String]) -> i32 {
         }
         Some(d) => d.to_string(),
     };
-    let pwd = sh.get_var("PWD").unwrap_or_default();
+    let pwd = sh
+        .get_var("PWD")
+        .filter(|p| !p.is_empty())
+        .or_else(|| std::env::current_dir().ok().map(|p| flesh_exec::bytes::decode_os(p.as_os_str())))
+        .unwrap_or_default();
     let mut candidates = Vec::new();
     let relative = !target.starts_with('/') && !target.starts_with("./") && !target.starts_with("../") && target != "." && target != "..";
     if relative {
         if let Some(cdpath) = sh.get_var("CDPATH") {
-            for d in cdpath.split(':').filter(|d| !d.is_empty()) {
-                candidates.push((format!("{}/{}", d, target), true));
+            if !cdpath.is_empty() {
+                for d in cdpath.split(':') {
+                    if d.is_empty() {
+                        candidates.push((target.clone(), false));
+                    } else {
+                        candidates.push((format!("{}/{}", d, target), true));
+                    }
+                }
             }
         }
     }
     candidates.push((target.clone(), false));
     for (cand, from_cdpath) in candidates {
-        let logical = if cand.starts_with('/') { normalize(&cand) } else { normalize(&format!("{}/{}", pwd, cand)) };
-        let dest = if physical { cand.clone() } else { logical.clone() };
+        let full = if cand.starts_with('/') { cand.clone() } else { format!("{}/{}", pwd, cand) };
+        let logical = if physical {
+            None
+        } else {
+            let Some(l) = normalize_checked(&full) else { continue };
+            Some(l)
+        };
+        let dest = if physical { cand.clone() } else { logical.clone().unwrap() };
         if std::env::set_current_dir(flesh_exec::bytes::to_path_buf(&dest)).is_ok() {
             let new_pwd = if physical {
-                std::env::current_dir().map(|p| flesh_exec::bytes::decode_os(p.as_os_str())).unwrap_or(logical)
+                std::env::current_dir()
+                    .map(|p| flesh_exec::bytes::decode_os(p.as_os_str()))
+                    .unwrap_or(dest)
             } else {
-                logical
+                logical.unwrap()
             };
             let _ = sh.set_var("OLDPWD", &pwd);
             let _ = sh.set_var("PWD", &new_pwd);
@@ -82,7 +106,22 @@ pub fn cd(sh: &mut Shell, args: &[String]) -> i32 {
 }
 
 pub fn pwd(sh: &mut Shell, args: &[String]) -> i32 {
-    let physical = args[1..].iter().any(|a| a == "-P");
+    let mut physical = false;
+    for a in &args[1..] {
+        if a == "--" {
+            break;
+        }
+        if !a.starts_with('-') || a.len() == 1 {
+            break;
+        }
+        for c in a[1..].chars() {
+            match c {
+                'P' => physical = true,
+                'L' => physical = false,
+                _ => return usage(sh, "pwd", &format!("-{}: invalid option", c)),
+            }
+        }
+    }
     let logical = sh.get_var("PWD").filter(|p| p.starts_with('/'));
     let path = match (physical, logical) {
         (false, Some(p)) => p,

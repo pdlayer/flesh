@@ -28,7 +28,10 @@ pub fn trap(sh: &mut Shell, args: &[String]) -> i32 {
         rest = &rest[1..];
     }
     if rest.is_empty() || rest.first().map(String::as_str) == Some("-p") {
-        let filter = if rest.first().map(String::as_str) == Some("-p") { &rest[1..] } else { &[] };
+        let mut filter = if rest.first().map(String::as_str) == Some("-p") { &rest[1..] } else { &[] };
+        if filter.first().map(String::as_str) == Some("--") {
+            filter = &filter[1..];
+        }
         let mut out = String::new();
         if filter.is_empty() {
             for (sig, action) in sh.traps_sorted() {
@@ -61,9 +64,10 @@ pub fn trap(sh: &mut Shell, args: &[String]) -> i32 {
         sh.out(&format!("{}\n", names.join("\n")));
         return 0;
     }
-    // POSIX: if the first operand is a number, every operand is a signal
-    // to reset; otherwise the first operand is the action.
-    let (action, sigs) = if rest[0].parse::<u32>().is_ok() {
+    // POSIX: if the first operand is a number, or there is only one operand
+    // and it names a signal, reset those signals; otherwise the first operand
+    // is the action (or `-` to reset).
+    let (action, sigs) = if rest[0].parse::<u32>().is_ok() || (rest.len() == 1 && parse_sig(&rest[0]).is_some()) {
         (None, rest)
     } else if rest[0] == "-" {
         (None, &rest[1..])
