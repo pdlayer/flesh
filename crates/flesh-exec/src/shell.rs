@@ -47,6 +47,8 @@ pub struct Options {
     pub highlight: bool,
     /// Offer completions from history in grey while typing.
     pub suggest: bool,
+    /// vi key bindings in the line editor (otherwise emacs ones).
+    pub vi: bool,
     // bash extensions, each switched on by its own option or all by `bash`.
     pub dbracket: bool,
     pub arrays: bool,
@@ -76,6 +78,8 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("monitor", Some('m')),
     ("highlight", None),
     ("suggest", None),
+    ("vi", None),
+    ("emacs", None),
     ("bash", None),
     ("dbracket", None),
     ("arrays", None),
@@ -107,6 +111,8 @@ impl Options {
             "monitor" => self.monitor,
             "highlight" => self.highlight,
             "suggest" => self.suggest,
+            "vi" => self.vi,
+            "emacs" => !self.vi,
             "bash" => BASH_FEATURES.iter().all(|f| self.get(f) == Some(true)),
             "dbracket" => self.dbracket,
             "arrays" => self.arrays,
@@ -127,6 +133,11 @@ impl Options {
             for f in BASH_FEATURES {
                 self.set(f, on);
             }
+            return true;
+        }
+        // The two editing modes exclude each other.
+        if name == "emacs" {
+            self.vi = !on;
             return true;
         }
         let slot = match name {
@@ -151,6 +162,7 @@ impl Options {
             "monitor" => &mut self.monitor,
             "highlight" => &mut self.highlight,
             "suggest" => &mut self.suggest,
+            "vi" => &mut self.vi,
             _ => return false,
         };
         *slot = on;
@@ -298,6 +310,11 @@ pub struct Shell {
     /// Read/write ends kept open for `<( )` and `>( )` until the command
     /// using them is done.
     pub(crate) procsubst_fds: Vec<i32>,
+    /// Line of the command running now.
+    pub lineno: usize,
+    /// Scripts and `-c` say which line an error comes from; an interactive
+    /// shell does not (every line is "line 1" there).
+    pub report_lines: bool,
     pub shell_pid: i32,
 }
 
@@ -342,6 +359,8 @@ impl Shell {
             in_subshell: false,
             local_frames: Vec::new(),
             procsubst_fds: Vec::new(),
+            lineno: 0,
+            report_lines: false,
             shell_pid: sys::getpid(),
         }
     }
@@ -705,7 +724,8 @@ impl Shell {
     }
 
     pub fn error(&self, msg: &str) {
-        let _ = sys::write_all(2, format!("flesh: {}\n", msg).as_bytes());
+        let line = if self.report_lines && self.lineno > 0 { format!("line {}: ", self.lineno) } else { String::new() };
+        let _ = sys::write_all(2, format!("flesh: {}{}\n", line, msg).as_bytes());
     }
 
     // ---- running source text ----
@@ -730,7 +750,8 @@ impl Shell {
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    self.error(&format!("line {}: syntax error: {}", p.line_of(e.pos), e.message));
+                    self.lineno = p.line_of(e.pos);
+                    self.error(&format!("syntax error: {}", e.message));
                     self.status = 2;
                     if !self.opts.interactive {
                         self.exit_status = 2;

@@ -50,6 +50,9 @@ pub struct Parser {
     // Spans of what the parser recognised, for syntax highlighting.
     tokens: Option<Vec<(Span, TokenKind)>>,
     features: Features,
+    // Last position whose line is known, so line numbers cost no rescan of
+    // the whole script for every command.
+    line_cache: (usize, usize),
 }
 
 /// bash syntax the parser accepts, switched on with `set -o` options.
@@ -91,7 +94,20 @@ impl Parser {
             alias_next_from: None,
             tokens: None,
             features: Features::default(),
+            line_cache: (0, 1),
         }
+    }
+
+    fn current_line(&mut self) -> usize {
+        let (mut p, mut line) = self.line_cache;
+        if self.pos < p {
+            p = 0;
+            line = 1;
+        }
+        let end = self.pos.min(self.s.len());
+        line += self.s[p..end].iter().filter(|&&c| c == '\n').count();
+        self.line_cache = (end, line);
+        line
     }
 
     pub fn set_features(&mut self, f: Features) {
@@ -938,7 +954,7 @@ impl Parser {
     }
 
     fn parse_simple(&mut self) -> Result<Command> {
-        let mut sc = SimpleCommand::default();
+        let mut sc = SimpleCommand { line: self.current_line(), ..Default::default() };
         loop {
             self.skip_blanks();
             match self.peek() {

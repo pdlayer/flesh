@@ -57,6 +57,8 @@ pub struct Request<'a> {
     pub refresh: Option<&'a dyn Fn() -> Option<(String, String)>>,
     /// Candidates for the text and cursor position, for Tab.
     pub complete: Option<&'a dyn Fn(&str, usize) -> Option<Completion>>,
+    /// vi editing: Esc switches to normal mode.
+    pub vi: bool,
 }
 
 pub struct Editor {
@@ -94,6 +96,25 @@ struct State {
     /// Rest of the suggested command, shown after the cursor.
     suggestion: String,
     search: Option<Search>,
+    vi: Vi,
+}
+
+/// vi normal-mode state for one line being edited.
+#[derive(Default)]
+struct Vi {
+    normal: bool,
+    /// Operator waiting for its motion (`d`, `c`, `y`) or `r` for a char.
+    pending: Option<char>,
+    count: Option<usize>,
+    /// Snapshots for `u`: each change in normal mode, and each whole
+    /// insert session, undoes in one step.
+    undo: Vec<(Vec<char>, usize)>,
+}
+
+enum ViAction {
+    Handled,
+    /// The key does the same as in insert mode (Enter, Ctrl+C...).
+    Pass(Key),
 }
 
 impl Editor {
@@ -120,7 +141,12 @@ impl Editor {
             prefix: String::new(),
             suggestion: String::new(),
             search: None,
+            vi: Vi::default(),
         };
+        if req.vi {
+            // A bar cursor in insert mode, a block in normal mode.
+            let _ = write_all(self.output, b"\x1b[6 q");
+        }
         let mut keys = KeyReader::new(self.input);
         self.render(&mut st, req);
         let result = loop {
@@ -154,7 +180,7 @@ impl Editor {
                 None => self.render(&mut st, req),
             }
         };
-        let _ = write_all(self.output, b"\x1b[?2004l");
+        let _ = write_all(self.output, if req.vi { b"\x1b[?2004l\x1b[0 q" as &[u8] } else { b"\x1b[?2004l" });
         drop(raw);
         Ok(result)
     }
@@ -164,6 +190,36 @@ impl Editor {
         let key = match self.handle_search(st, key, req) {
             Some(k) => k,
             None => return None,
+        };
+        // A fast typist's Esc followed by a key arrives as one Alt
+        // sequence; in vi insert mode that always means "leave insert mode,
+        // then this key".
+        let key = match key {
+            Key::Alt(c) if req.vi && !st.vi.normal => {
+                st.vi.normal = true;
+                st.cursor = st.cursor.saturating_sub(1);
+                let _ = write_all(self.output, b"\x1b[2 q");
+                Key::Char(c)
+            }
+            k => k,
+        };
+        let key = if req.vi {
+            if !st.vi.normal && key == Key::Esc {
+                st.vi.normal = true;
+                st.cursor = st.cursor.saturating_sub(1);
+                let _ = write_all(self.output, b"\x1b[2 q");
+                return None;
+            }
+            if st.vi.normal {
+                match self.vi_normal(st, key, req) {
+                    ViAction::Handled => return None,
+                    ViAction::Pass(k) => k,
+                }
+            } else {
+                key
+            }
+        } else {
+            key
         };
         let at_end = st.cursor == st.buf.len();
         // Moving right at the end of the line takes the suggestion.
@@ -274,12 +330,12 @@ impl Editor {
             }
             Key::Up | Key::Ctrl('p') => {
                 if !move_line(st, -1) {
-                    history_step(st, req.history, -1);
+                    history_step(st, req.history, -1, true);
                 }
             }
             Key::Down | Key::Ctrl('n') => {
                 if !move_line(st, 1) {
-                    history_step(st, req.history, 1);
+                    history_step(st, req.history, 1, true);
                 }
             }
             Key::Ctrl('r') => {
@@ -299,6 +355,224 @@ impl Editor {
         for c in s.chars() {
             st.buf.insert(st.cursor, c);
             st.cursor += 1;
+        }
+    }
+
+    fn vi_insert_mode(&mut self, st: &mut State) {
+        st.vi.normal = false;
+        let _ = write_all(self.output, b"\x1b[6 q");
+    }
+
+    fn vi_snapshot(st: &mut State) {
+        st.vi.undo.push((st.buf.clone(), st.cursor));
+    }
+
+    /// Where a motion key moves the cursor, or None if it is not a motion.
+    fn vi_motion(buf: &[char], cur: usize, key: &Key, count: usize) -> Option<usize> {
+        let n = buf.len();
+        let mut p = cur;
+        for _ in 0..count {
+            p = match key {
+                Key::Char('h') | Key::Left | Key::Backspace => p.saturating_sub(1),
+                Key::Char('l') | Key::Right | Key::Char(' ') => (p + 1).min(n),
+                Key::Char('0') | Key::Home => line_start(buf, p),
+                Key::Char('^') => {
+                    let s = line_start(buf, p);
+                    let e = line_end(buf, p);
+                    (s..e).find(|&i| !buf[i].is_whitespace()).unwrap_or(e)
+                }
+                Key::Char('$') | Key::End => line_end(buf, p),
+                Key::Char('w') => vi_next_word(buf, p, false),
+                Key::Char('W') => vi_next_word(buf, p, true),
+                Key::Char('b') => vi_prev_word(buf, p, false),
+                Key::Char('B') => vi_prev_word(buf, p, true),
+                Key::Char('e') => vi_word_end(buf, p, false),
+                Key::Char('E') => vi_word_end(buf, p, true),
+                _ => return None,
+            };
+        }
+        Some(p)
+    }
+
+    fn vi_normal(&mut self, st: &mut State, key: Key, req: &Request) -> ViAction {
+        // Keys that do the same in both modes.
+        if matches!(key, Key::Enter | Key::Ctrl(_) | Key::Tab | Key::Paste(_) | Key::Up | Key::Down) {
+            st.vi.pending = None;
+            st.vi.count = None;
+            return ViAction::Pass(key);
+        }
+        if let Key::Char(d @ '0'..='9') = key {
+            if d != '0' || st.vi.count.is_some() {
+                let c = st.vi.count.unwrap_or(0) * 10 + d.to_digit(10).unwrap() as usize;
+                st.vi.count = Some(c.min(10_000));
+                return ViAction::Handled;
+            }
+        }
+        let count = st.vi.count.take().unwrap_or(1);
+        let n = st.buf.len();
+
+        if let Some(op) = st.vi.pending.take() {
+            if op == 'r' {
+                if let Key::Char(c) = key {
+                    if st.cursor + count <= n {
+                        Self::vi_snapshot(st);
+                        for i in st.cursor..st.cursor + count {
+                            st.buf[i] = c;
+                        }
+                        st.cursor += count - 1;
+                    }
+                }
+                return ViAction::Handled;
+            }
+            // dd / cc / yy act on the whole line.
+            let (a, b) = if key == Key::Char(op) {
+                let s = line_start(&st.buf, st.cursor);
+                let e = line_end(&st.buf, st.cursor);
+                (s, e)
+            } else {
+                // cw behaves like ce, as in vi.
+                let key = match (op, &key) {
+                    ('c', Key::Char('w')) => Key::Char('e'),
+                    ('c', Key::Char('W')) => Key::Char('E'),
+                    _ => key.clone(),
+                };
+                let Some(t) = Self::vi_motion(&st.buf, st.cursor, &key, count) else { return ViAction::Handled };
+                let inclusive = matches!(key, Key::Char('e') | Key::Char('E'));
+                if t >= st.cursor {
+                    (st.cursor, if inclusive { (t + 1).min(n) } else { t })
+                } else {
+                    (t, st.cursor)
+                }
+            };
+            self.kill = st.buf[a..b].iter().collect();
+            if op != 'y' {
+                Self::vi_snapshot(st);
+                st.buf.drain(a..b);
+            }
+            st.cursor = a;
+            if op == 'c' {
+                self.vi_insert_mode(st);
+                return ViAction::Handled;
+            }
+            self.vi_clamp(st);
+            return ViAction::Handled;
+        }
+
+        if let Some(t) = Self::vi_motion(&st.buf, st.cursor, &key, count) {
+            st.cursor = t;
+            self.vi_clamp(st);
+            return ViAction::Handled;
+        }
+        match key {
+            Key::Char('i') | Key::Insert => {
+                Self::vi_snapshot(st);
+                self.vi_insert_mode(st);
+            }
+            Key::Char('a') => {
+                Self::vi_snapshot(st);
+                st.cursor = (st.cursor + 1).min(n);
+                self.vi_insert_mode(st);
+            }
+            Key::Char('I') => {
+                Self::vi_snapshot(st);
+                st.cursor = Self::vi_motion(&st.buf, st.cursor, &Key::Char('^'), 1).unwrap_or(0);
+                self.vi_insert_mode(st);
+            }
+            Key::Char('A') => {
+                Self::vi_snapshot(st);
+                st.cursor = line_end(&st.buf, st.cursor);
+                self.vi_insert_mode(st);
+            }
+            Key::Char('x') | Key::Delete => {
+                if st.cursor < n {
+                    Self::vi_snapshot(st);
+                    let end = (st.cursor + count).min(line_end(&st.buf, st.cursor));
+                    self.kill = st.buf.drain(st.cursor..end).collect();
+                    self.vi_clamp(st);
+                }
+            }
+            Key::Char('X') => {
+                let start = st.cursor.saturating_sub(count).max(line_start(&st.buf, st.cursor));
+                if start < st.cursor {
+                    Self::vi_snapshot(st);
+                    self.kill = st.buf.drain(start..st.cursor).collect();
+                    st.cursor = start;
+                }
+            }
+            Key::Char('D') | Key::Char('C') => {
+                Self::vi_snapshot(st);
+                let end = line_end(&st.buf, st.cursor);
+                self.kill = st.buf.drain(st.cursor..end).collect();
+                if key == Key::Char('C') {
+                    self.vi_insert_mode(st);
+                } else {
+                    self.vi_clamp(st);
+                }
+            }
+            Key::Char('s') => {
+                Self::vi_snapshot(st);
+                let end = (st.cursor + count).min(line_end(&st.buf, st.cursor));
+                self.kill = st.buf.drain(st.cursor..end).collect();
+                self.vi_insert_mode(st);
+            }
+            Key::Char('S') => {
+                Self::vi_snapshot(st);
+                let s = line_start(&st.buf, st.cursor);
+                let e = line_end(&st.buf, st.cursor);
+                self.kill = st.buf.drain(s..e).collect();
+                st.cursor = s;
+                self.vi_insert_mode(st);
+            }
+            Key::Char(c @ ('d' | 'c' | 'y' | 'r')) => {
+                st.vi.pending = Some(c);
+                st.vi.count = if count > 1 { Some(count) } else { None };
+            }
+            Key::Char(c @ ('p' | 'P')) => {
+                if !self.kill.is_empty() {
+                    Self::vi_snapshot(st);
+                    let at = if c == 'p' && n > 0 { (st.cursor + 1).min(n) } else { st.cursor };
+                    let text: Vec<char> = self.kill.chars().collect::<Vec<_>>().repeat(count);
+                    let len = text.len();
+                    st.buf.splice(at..at, text);
+                    st.cursor = at + len - 1;
+                }
+            }
+            Key::Char('~') => {
+                if st.cursor < n {
+                    Self::vi_snapshot(st);
+                    let end = (st.cursor + count).min(n);
+                    for i in st.cursor..end {
+                        let c = st.buf[i];
+                        st.buf[i] = if c.is_uppercase() { c.to_lowercase().next().unwrap_or(c) } else { c.to_uppercase().next().unwrap_or(c) };
+                    }
+                    st.cursor = end;
+                    self.vi_clamp(st);
+                }
+            }
+            Key::Char('u') => {
+                if let Some((buf, cur)) = st.vi.undo.pop() {
+                    st.buf = buf;
+                    st.cursor = cur;
+                    self.vi_clamp(st);
+                }
+            }
+            Key::Char('k') => {
+                history_step(st, req.history, -1, false);
+                st.cursor = 0;
+            }
+            Key::Char('j') => {
+                history_step(st, req.history, 1, false);
+                st.cursor = 0;
+            }
+            _ => {}
+        }
+        ViAction::Handled
+    }
+
+    /// In normal mode the cursor sits on a character, never past the end.
+    fn vi_clamp(&self, st: &mut State) {
+        if st.vi.normal && !st.buf.is_empty() && st.cursor >= st.buf.len() {
+            st.cursor = st.buf.len() - 1;
         }
     }
 
@@ -603,12 +877,12 @@ impl Editor {
 
 /// Walks history; only commands starting with what was typed before the
 /// first Up are shown, so `git` + Up goes straight to git commands.
-fn history_step(st: &mut State, history: &[String], dir: isize) {
+fn history_step(st: &mut State, history: &[String], dir: isize, use_prefix: bool) {
     let n = history.len();
     if st.history_pos >= n {
         st.history_pos = n;
         st.edited = st.buf.clone();
-        st.prefix = st.buf.iter().collect();
+        st.prefix = if use_prefix { st.buf.iter().collect() } else { String::new() };
     }
     let current: String = st.buf.iter().collect();
     let mut i = st.history_pos as isize;
@@ -631,6 +905,64 @@ fn history_step(st: &mut State, history: &[String], dir: isize) {
             return;
         }
     }
+}
+
+/// Word classes for vi motions: blank, word characters, other symbols.
+/// With `big`, any run of non-blanks is one word (W, B, E).
+fn vi_class(c: char, big: bool) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if big || is_word(c) {
+        1
+    } else {
+        2
+    }
+}
+
+fn vi_next_word(buf: &[char], mut i: usize, big: bool) -> usize {
+    let n = buf.len();
+    if i >= n {
+        return n;
+    }
+    let c = vi_class(buf[i], big);
+    while i < n && c != 0 && vi_class(buf[i], big) == c {
+        i += 1;
+    }
+    while i < n && vi_class(buf[i], big) == 0 {
+        i += 1;
+    }
+    i
+}
+
+fn vi_prev_word(buf: &[char], mut i: usize, big: bool) -> usize {
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && vi_class(buf[i], big) == 0 {
+        i -= 1;
+    }
+    let c = vi_class(buf[i], big);
+    while i > 0 && vi_class(buf[i - 1], big) == c {
+        i -= 1;
+    }
+    i
+}
+
+fn vi_word_end(buf: &[char], mut i: usize, big: bool) -> usize {
+    let n = buf.len();
+    if i + 1 >= n {
+        return i.min(n.saturating_sub(1));
+    }
+    i += 1;
+    while i + 1 < n && vi_class(buf[i], big) == 0 {
+        i += 1;
+    }
+    let c = vi_class(buf[i], big);
+    while i + 1 < n && vi_class(buf[i + 1], big) == c {
+        i += 1;
+    }
+    i
 }
 
 fn common_prefix<'a>(mut items: impl Iterator<Item = &'a str>) -> String {

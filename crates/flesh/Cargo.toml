@@ -13,3 +13,4 @@ flesh-exec.workspace = true
 flesh-builtins.workspace = true
 flesh-line.workspace = true
 flesh-history.workspace = true
+flesh-term.workspace = true

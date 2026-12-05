@@ -60,6 +60,8 @@ pub struct SimpleCommand {
     /// `local a=(1 2)` and friends: array assignments given as arguments to
     /// a declaration command, applied after it ran (bash).
     pub decl_assignments: Vec<Assignment>,
+    /// 1-based source line, for error messages and LINENO.
+    pub line: usize,
 }
 
 #[derive(Debug, Clone)]

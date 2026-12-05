@@ -104,6 +104,28 @@ flesh has its own line editor with the usual readline keys:
 | `Ctrl+C` | drop the line |
 | `Alt+Enter` | new line without running |
 
+#### vi mode
+
+```sh
+set -o vi       # and `set -o emacs` to go back
+```
+
+You start each line in insert mode (bar cursor); `Esc` switches to
+normal mode (block cursor). Normal mode has the usual vi keys:
+
+- moving: `h` `l` `0` `^` `$` `w` `b` `e` `W` `B` `E`
+- inserting: `i` `a` `I` `A`
+- changing: `x` `X` `D` `C` `s` `S` `r` `~`, and the operators `d`, `c`,
+  `y` with any motion (`dw`, `c$`, `yb`...) or doubled for the whole line
+  (`dd`, `cc`, `yy`)
+- pasting: `p` `P`; undo: `u`
+- counts: `3x`, `2dw`, `d2w`
+- `k` / `j` walk through history, `Enter` runs the line
+
+In insert mode the emacs keys above keep working. If you type `Esc` and
+the next key very quickly, your terminal sends them as one Alt key; flesh
+treats that as `Esc` followed by the key, so nothing is lost.
+
 Commands can span several lines: if you press Enter on something
 unfinished (an open quote, `if` without `fi`, a here-document), flesh
 starts a new line instead of running it, and the whole command stays
@@ -345,8 +367,11 @@ These are planned and missing today, so scripts that use them will not
 work yet:
 
 - loading the bash-completion collection automatically (with
-  `set -o bash` its scripts can be sourced by hand)
+  `set -o bash` its scripts can be sourced by hand, but most of them
+  rely on bash builtins flesh does not have yet, such as `compopt`,
+  `shopt` and extended globs)
 - `fc`
+- loading bash-completion's per-command scripts automatically
 - vi editing mode
 - the segment prompt (`prompt left ...`) and `~/.fleshrc`
 - character sets other than UTF-8 and plain ASCII
@@ -378,6 +403,22 @@ Startup order:
 
 Scripts and `flesh -c` never read `~/.fleshrc`, so your settings cannot
 change how scripts behave.
+
+## Errors
+
+A mistake typed at the prompt is shown with the line and a mark under
+the problem:
+
+```text
+flesh: syntax error: unexpected 'fi'
+  |
+1 | echo hi; fi
+  |          ^^
+```
+
+Errors in scripts and `flesh -c` name the line they come from, for
+example `flesh: line 12: foo: not found`, and `$LINENO` holds the line
+of the running command.
 
 ## Reporting problems
 

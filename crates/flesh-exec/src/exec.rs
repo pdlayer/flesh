@@ -490,6 +490,10 @@ impl Shell {
 
     fn run_simple(&mut self, sc: &SimpleCommand, in_child: bool) -> i32 {
         self.cmdsub_status = None;
+        if sc.line > 0 {
+            self.lineno = sc.line;
+            let _ = self.set_var("LINENO", &sc.line.to_string());
+        }
         let words = match self.expand_words(&sc.words) {
             Ok(w) => w,
             Err(e) => return self.expansion_failed(e),

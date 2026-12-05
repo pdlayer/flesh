@@ -171,7 +171,8 @@ fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
             if !buf.is_empty() {
                 let mut p = Parser::new(&buf);
                 if let Err(e) = p.parse_all() {
-                    sh.error(&format!("line {}: syntax error: {}", p.line_of(e.pos), e.message));
+                    sh.lineno = p.line_of(e.pos);
+                    sh.error(&format!("syntax error: {}", e.message));
                     sh.status = 2;
                 }
             }
@@ -241,6 +242,35 @@ fn is_known_command(sh: &Shell, name: &str) -> bool {
         || if name.contains('/') { sys::is_executable(name) } else { sh.find_in_path(name).is_some() }
 }
 
+/// A syntax error shown with the line it is on and a mark under the
+/// offending text, in the style of compiler diagnostics:
+///
+/// ```text
+/// flesh: syntax error: unexpected 'fi'
+///   |
+/// 1 | echo a; fi
+///   |         ^^
+/// ```
+fn pretty_syntax_error(src: &str, pos: usize, message: &str, color: bool) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let pos = pos.min(chars.len());
+    let line_start = chars[..pos].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    let line_end = chars[pos..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| pos + i);
+    let line_no = 1 + chars[..line_start].iter().filter(|&&c| c == '\n').count();
+    let text: String = chars[line_start..line_end].iter().collect();
+    let col: usize = chars[line_start..pos].iter().map(|&c| flesh_term::char_width(c)).sum();
+    // Underline the whole token that caused the error.
+    let len = chars[pos..line_end].iter().take_while(|c| !c.is_whitespace()).count().max(1);
+    let gutter = line_no.to_string().len();
+    let (red, bold, reset) = if color { ("\x1b[1;31m", "\x1b[1m", "\x1b[0m") } else { ("", "", "") };
+    format!(
+        "flesh: {red}syntax error{reset}: {bold}{message}{reset}\n{pad} |\n{line_no} | {text}\n{pad} | {sp}{red}{carets}{reset}\n",
+        pad = " ".repeat(gutter),
+        sp = " ".repeat(col),
+        carets = "^".repeat(len),
+    )
+}
+
 /// Parses and runs one finished command line from the editor.
 fn run_line(sh: &mut Shell, line: &str, warned: &mut bool) -> bool {
     let src = format!("{}\n", line);
@@ -253,7 +283,8 @@ fn run_line(sh: &mut Shell, line: &str, warned: &mut bool) -> bool {
             Ok(Some(prog)) => progs.push(prog),
             Ok(None) => break,
             Err(e) => {
-                sh.error(&format!("syntax error: {}", e.message));
+                let color = sys::isatty(2);
+                let _ = sys::write_all(2, pretty_syntax_error(&src, e.pos, &e.message, color).as_bytes());
                 sh.status = 2;
                 return true;
             }
@@ -446,6 +477,7 @@ fn run_editor(sh: &mut Shell) {
                 wake_fd: if segmented { wake_r } else { -1 },
                 refresh: Some(&refresh),
                 complete: Some(&complete_fn),
+                vi: shr.opts.vi,
             };
             editor.read(&req)
         };
@@ -505,6 +537,7 @@ fn main() {
         }
         sh.positional = rest.collect();
         sh.opts.interactive = args.interactive;
+        sh.report_lines = !args.interactive;
         startup::run(&mut sh, login);
         sh.run_source(&cmd);
     } else if let Some(script) = args.script {
@@ -517,6 +550,7 @@ fn main() {
         };
         sh.arg0 = script;
         sh.positional = args.rest;
+        sh.report_lines = true;
         startup::run(&mut sh, login);
         sh.run_source(&src);
     } else {
@@ -541,4 +575,13 @@ fn main() {
     }
     sh.run_exit_trap();
     std::process::exit(sh.final_status());
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn syntax_error_points_at_the_token() {
+        let out = super::pretty_syntax_error("echo a\nfoo; fi bar\n", 12, "unexpected 'fi'", false);
+        assert_eq!(out, "flesh: syntax error: unexpected 'fi'\n  |\n2 | foo; fi bar\n  |      ^^\n");
+    }
 }
