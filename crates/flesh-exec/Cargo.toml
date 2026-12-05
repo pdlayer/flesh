@@ -1,0 +1,11 @@
+[package]
+name = "flesh-exec"
+description = "Expansion and execution engine of the flesh shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+flesh-syntax.workspace = true

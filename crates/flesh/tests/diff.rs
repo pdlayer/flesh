@@ -1,0 +1,39 @@
+//! Differential tests: every script in tests/scripts is run by flesh and
+//! by dash, and their output and exit status must match. dash is the
+//! reference because it is the de-facto /bin/sh that flesh aims to replace.
+
+use std::path::Path;
+use std::process::Command;
+
+fn run(shell: &str, script: &Path) -> (String, i32) {
+    let out = Command::new(shell).arg(script).env("LC_ALL", "C").output().expect("run shell");
+    (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1))
+}
+
+#[test]
+fn scripts_match_dash() {
+    let Some(dash) = ["/usr/bin/dash", "/bin/dash"].into_iter().find(|p| Path::new(p).exists()) else {
+        eprintln!("dash not installed, skipping differential tests");
+        return;
+    };
+    let flesh = env!("CARGO_BIN_EXE_flesh");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts");
+    let mut scripts: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    scripts.sort();
+    let mut failures = Vec::new();
+    for s in &scripts {
+        let expected = run(dash, s);
+        let got = run(flesh, s);
+        if expected != got {
+            failures.push(format!(
+                "{}\n--- dash (status {})\n{}--- flesh (status {})\n{}",
+                s.display(),
+                expected.1,
+                expected.0,
+                got.1,
+                got.0
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{} of {} scripts differ:\n\n{}", failures.len(), scripts.len(), failures.join("\n"));
+}

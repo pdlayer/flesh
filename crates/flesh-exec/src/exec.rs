@@ -1,0 +1,569 @@
+use std::rc::Rc;
+
+use flesh_syntax::ast::*;
+
+use crate::expand::ExpandError;
+use crate::{pattern, sys, Flow, Shell};
+
+/// Special builtins whose name always wins over functions (POSIX 2.9.1).
+impl Shell {
+    pub fn run_program(&mut self, p: &Program) -> i32 {
+        for item in &p.items {
+            if item.background {
+                self.run_background(&item.and_or);
+            } else {
+                self.run_and_or(&item.and_or);
+            }
+            if self.flow != Flow::Normal {
+                break;
+            }
+        }
+        self.status
+    }
+
+    fn run_background(&mut self, ao: &AndOr) {
+        match sys::fork() {
+            Ok(0) => {
+                let interactive = self.opts.interactive;
+                self.enter_child();
+                // Without job control a background command must not steal
+                // the terminal's input or be killed by the user's Ctrl+C.
+                if !interactive {
+                    sys::ignore_signal(libc::SIGINT);
+                    sys::ignore_signal(libc::SIGQUIT);
+                    if let Ok(fd) = sys::open("/dev/null", libc::O_RDONLY) {
+                        let _ = sys::dup2(fd, 0);
+                        sys::close(fd);
+                    }
+                }
+                self.run_and_or(ao);
+                self.exit_child();
+            }
+            Ok(pid) => {
+                self.last_bg = Some(pid);
+                self.bg_pids.push(pid);
+                self.status = 0;
+            }
+            Err(e) => {
+                self.error(&format!("cannot fork: {}", sys::strerror(&e)));
+                self.status = 2;
+            }
+        }
+    }
+
+    fn run_and_or(&mut self, ao: &AndOr) -> i32 {
+        let n = ao.rest.len();
+        // `set -e` ignores failures of every pipeline but the last one in
+        // an && / || list: `test -f x && rm x` must not abort the script.
+        if n > 0 {
+            self.errexit_off += 1;
+        }
+        let mut st = self.run_pipeline(&ao.first);
+        if n > 0 {
+            self.errexit_off -= 1;
+        }
+        for (i, (op, pl)) in ao.rest.iter().enumerate() {
+            if self.flow != Flow::Normal {
+                return st;
+            }
+            let run = match op {
+                AndOrOp::And => st == 0,
+                AndOrOp::Or => st != 0,
+            };
+            if run {
+                let last = i == n - 1;
+                if !last {
+                    self.errexit_off += 1;
+                }
+                st = self.run_pipeline(pl);
+                if !last {
+                    self.errexit_off -= 1;
+                }
+            }
+        }
+        self.status = st;
+        st
+    }
+
+    fn run_pipeline(&mut self, pl: &Pipeline) -> i32 {
+        if pl.negated {
+            self.errexit_off += 1;
+        }
+        let mut st = if pl.commands.len() == 1 { self.run_command(&pl.commands[0], false) } else { self.run_multi(&pl.commands) };
+        if pl.negated {
+            self.errexit_off -= 1;
+            st = (st == 0) as i32;
+        }
+        self.status = st;
+        st
+    }
+
+    fn run_multi(&mut self, cmds: &[Command]) -> i32 {
+        let n = cmds.len();
+        let mut pids = Vec::with_capacity(n);
+        let mut prev_read: Option<i32> = None;
+        for (i, cmd) in cmds.iter().enumerate() {
+            let (r, w) = if i < n - 1 {
+                match sys::pipe() {
+                    Ok(p) => (Some(p.0), Some(p.1)),
+                    Err(e) => {
+                        self.error(&format!("cannot create pipe: {}", sys::strerror(&e)));
+                        break;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            match sys::fork() {
+                Ok(0) => {
+                    self.enter_child();
+                    if let Some(fd) = prev_read {
+                        let _ = sys::dup2(fd, 0);
+                        sys::close(fd);
+                    }
+                    if let (Some(r), Some(w)) = (r, w) {
+                        let _ = sys::dup2(w, 1);
+                        sys::close(w);
+                        sys::close(r);
+                    }
+                    self.run_command(cmd, true);
+                    self.exit_child();
+                }
+                Ok(pid) => pids.push(pid),
+                Err(e) => self.error(&format!("cannot fork: {}", sys::strerror(&e))),
+            }
+            if let Some(fd) = prev_read {
+                sys::close(fd);
+            }
+            if let Some(w) = w {
+                sys::close(w);
+            }
+            prev_read = r;
+        }
+        if let Some(fd) = prev_read {
+            sys::close(fd);
+        }
+        let mut st = 0;
+        for pid in pids {
+            st = sys::wait_pid(pid);
+        }
+        self.check_errexit(st);
+        st
+    }
+
+    fn check_errexit(&mut self, st: i32) {
+        if st != 0 && self.opts.errexit && self.errexit_off == 0 && self.flow == Flow::Normal {
+            self.flow = Flow::Exit;
+            self.exit_status = st;
+        }
+    }
+
+    /// `in_child` means this process was forked just for this command, so
+    /// an external program can replace it instead of forking again.
+    fn run_command(&mut self, cmd: &Command, in_child: bool) -> i32 {
+        let st = match cmd {
+            Command::Simple(sc) => self.run_simple(sc, in_child),
+            Command::Compound(cc, redirs) => {
+                let saved = match self.apply_redirects(redirs) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.error(&e);
+                        self.status = 1;
+                        return 1;
+                    }
+                };
+                let st = self.run_compound(cc, in_child);
+                self.restore_fds(saved);
+                st
+            }
+            Command::FunctionDef(f) => {
+                self.functions.insert(f.name.clone(), Rc::clone(f));
+                0
+            }
+        };
+        self.status = st;
+        st
+    }
+
+    fn run_compound(&mut self, cc: &CompoundCommand, in_child: bool) -> i32 {
+        match cc {
+            CompoundCommand::Brace(p) => self.run_program(p),
+            CompoundCommand::Subshell(p) => {
+                if in_child {
+                    return self.run_program(p);
+                }
+                match sys::fork() {
+                    Ok(0) => {
+                        self.enter_child();
+                        self.run_program(p);
+                        self.exit_child();
+                    }
+                    Ok(pid) => {
+                        let st = sys::wait_pid(pid);
+                        self.check_errexit(st);
+                        st
+                    }
+                    Err(e) => {
+                        self.error(&format!("cannot fork: {}", sys::strerror(&e)));
+                        2
+                    }
+                }
+            }
+            CompoundCommand::If { branches, otherwise } => {
+                for (cond, body) in branches {
+                    self.errexit_off += 1;
+                    let c = self.run_program(cond);
+                    self.errexit_off -= 1;
+                    if self.flow != Flow::Normal {
+                        return c;
+                    }
+                    if c == 0 {
+                        return self.run_program(body);
+                    }
+                }
+                match otherwise {
+                    Some(p) => self.run_program(p),
+                    None => 0,
+                }
+            }
+            CompoundCommand::Loop { kind, cond, body } => {
+                self.loop_depth += 1;
+                let mut st = 0;
+                loop {
+                    self.errexit_off += 1;
+                    let c = self.run_program(cond);
+                    self.errexit_off -= 1;
+                    if self.loop_control() {
+                        break;
+                    }
+                    if (c == 0) != (*kind == LoopKind::While) {
+                        break;
+                    }
+                    st = self.run_program(body);
+                    if self.loop_control() {
+                        break;
+                    }
+                }
+                self.loop_depth -= 1;
+                if self.flow == Flow::Normal {
+                    self.status = st;
+                }
+                st
+            }
+            CompoundCommand::For { var, words, body } => {
+                let items = match words {
+                    Some(ws) => match self.expand_words(ws) {
+                        Ok(v) => v,
+                        Err(e) => return self.expansion_failed(e),
+                    },
+                    None => self.positional.clone(),
+                };
+                self.loop_depth += 1;
+                let mut st = 0;
+                for item in items {
+                    if let Err(e) = self.set_var(var, &item) {
+                        self.error(&e.0);
+                        st = 1;
+                        break;
+                    }
+                    st = self.run_program(body);
+                    if self.loop_control() {
+                        break;
+                    }
+                }
+                self.loop_depth -= 1;
+                st
+            }
+            CompoundCommand::Case { word, arms } => {
+                let subject = match self.expand_string(word) {
+                    Ok(s) => s,
+                    Err(e) => return self.expansion_failed(e),
+                };
+                for arm in arms {
+                    for pat in &arm.patterns {
+                        let p = match self.expand_pattern(pat) {
+                            Ok(p) => p,
+                            Err(e) => return self.expansion_failed(e),
+                        };
+                        if pattern::matches(&p, &subject) {
+                            return self.run_program(&arm.body);
+                        }
+                    }
+                }
+                0
+            }
+        }
+    }
+
+    /// Consumes a pending break/continue aimed at the current loop.
+    /// Returns true when the loop must stop.
+    fn loop_control(&mut self) -> bool {
+        match self.flow {
+            Flow::Normal => false,
+            Flow::Break(n) => {
+                self.flow = if n > 1 { Flow::Break(n - 1) } else { Flow::Normal };
+                true
+            }
+            Flow::Continue(n) => {
+                if n > 1 {
+                    self.flow = Flow::Continue(n - 1);
+                    true
+                } else {
+                    self.flow = Flow::Normal;
+                    false
+                }
+            }
+            Flow::Return | Flow::Exit => true,
+        }
+    }
+
+    fn expansion_failed(&mut self, e: ExpandError) -> i32 {
+        self.error(&e.0);
+        // POSIX: an expansion error makes a non-interactive shell exit.
+        if !self.opts.interactive {
+            self.flow = Flow::Exit;
+            self.exit_status = 2;
+        }
+        self.status = 2;
+        2
+    }
+
+    fn expand_assignments(&mut self, assigns: &[Assignment]) -> Result<Vec<(String, String)>, ExpandError> {
+        let mut out = Vec::with_capacity(assigns.len());
+        for a in assigns {
+            out.push((a.name.clone(), self.expand_string(&a.value)?));
+        }
+        Ok(out)
+    }
+
+    fn trace(&self, assigns: &[(String, String)], words: &[String]) {
+        if !self.opts.xtrace {
+            return;
+        }
+        let ps4 = self.get_var("PS4").unwrap_or_else(|| "+ ".into());
+        let mut parts: Vec<String> = assigns.iter().map(|(k, v)| format!("{}={}", k, quote_for_trace(v))).collect();
+        parts.extend(words.iter().map(|w| quote_for_trace(w)));
+        let _ = sys::write_all(2, format!("{}{}\n", ps4, parts.join(" ")).as_bytes());
+    }
+
+    fn run_simple(&mut self, sc: &SimpleCommand, in_child: bool) -> i32 {
+        self.cmdsub_status = None;
+        let words = match self.expand_words(&sc.words) {
+            Ok(w) => w,
+            Err(e) => return self.expansion_failed(e),
+        };
+        let assigns = match self.expand_assignments(&sc.assignments) {
+            Ok(a) => a,
+            Err(e) => return self.expansion_failed(e),
+        };
+        self.trace(&assigns, &words);
+
+        if words.is_empty() {
+            // Redirections still happen (`> file` creates it), but they
+            // only last for this empty command.
+            let saved = match self.apply_redirects(&sc.redirects) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.error(&e);
+                    return 1;
+                }
+            };
+            self.restore_fds(saved);
+            for (k, v) in &assigns {
+                if let Err(e) = self.set_var(k, v) {
+                    self.error(&e.0);
+                    return self.special_failure(1);
+                }
+            }
+            let st = self.cmdsub_status.unwrap_or(0);
+            self.check_errexit(st);
+            return st;
+        }
+
+        let name = words[0].clone();
+        let builtin = self.builtin(&name);
+
+        if let Some(b) = builtin.filter(|b| b.special) {
+            for (k, v) in &assigns {
+                if let Err(e) = self.set_var(k, v) {
+                    self.error(&e.0);
+                    return self.special_failure(1);
+                }
+            }
+            let saved = match self.apply_redirects(&sc.redirects) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.error(&e);
+                    return self.special_failure(1);
+                }
+            };
+            let st = (b.run)(self, &words);
+            // `exec` with only redirections changes the shell's own fds.
+            if name == "exec" && words.len() == 1 {
+                saved.forget();
+            } else {
+                self.restore_fds(saved);
+            }
+            self.check_errexit(st);
+            return st;
+        }
+
+        if let Some(f) = self.functions.get(&name).cloned() {
+            let saved_vars = self.temp_assign(&assigns, true);
+            let st = match self.apply_redirects(&sc.redirects) {
+                Ok(saved) => {
+                    let st = self.call_function(&f, &words[1..]);
+                    self.restore_fds(saved);
+                    st
+                }
+                Err(e) => {
+                    self.error(&e);
+                    1
+                }
+            };
+            self.undo_temp_assign(saved_vars);
+            self.check_errexit(st);
+            return st;
+        }
+
+        if let Some(b) = builtin {
+            let saved_vars = self.temp_assign(&assigns, false);
+            let st = match self.apply_redirects(&sc.redirects) {
+                Ok(saved) => {
+                    let st = (b.run)(self, &words);
+                    self.restore_fds(saved);
+                    st
+                }
+                Err(e) => {
+                    self.error(&e);
+                    1
+                }
+            };
+            self.undo_temp_assign(saved_vars);
+            self.check_errexit(st);
+            return st;
+        }
+
+        if in_child {
+            self.exec_external(&words, &assigns, &sc.redirects);
+        }
+        let st = match sys::fork() {
+            Ok(0) => {
+                self.enter_child();
+                self.exec_external(&words, &assigns, &sc.redirects);
+            }
+            Ok(pid) => sys::wait_pid(pid),
+            Err(e) => {
+                self.error(&format!("cannot fork: {}", sys::strerror(&e)));
+                2
+            }
+        };
+        self.check_errexit(st);
+        st
+    }
+
+    fn special_failure(&mut self, st: i32) -> i32 {
+        // Errors in special builtins abort a script (POSIX 2.8.1).
+        if !self.opts.interactive {
+            self.flow = Flow::Exit;
+            self.exit_status = st;
+        }
+        st
+    }
+
+    fn temp_assign(&mut self, assigns: &[(String, String)], export: bool) -> Vec<(String, Option<crate::Var>)> {
+        let mut saved = Vec::new();
+        for (k, v) in assigns {
+            saved.push((k.clone(), self.vars_snapshot(k)));
+            if let Err(e) = self.set_var(k, v) {
+                self.error(&e.0);
+                continue;
+            }
+            if export {
+                self.export_var(k);
+            }
+        }
+        saved
+    }
+
+    fn undo_temp_assign(&mut self, saved: Vec<(String, Option<crate::Var>)>) {
+        for (k, v) in saved.into_iter().rev() {
+            self.restore_var(&k, v);
+        }
+    }
+
+    pub fn call_function(&mut self, f: &FunctionDef, args: &[String]) -> i32 {
+        let saved = std::mem::replace(&mut self.positional, args.to_vec());
+        self.func_depth += 1;
+        let mut st = self.run_command(&f.body, false);
+        self.func_depth -= 1;
+        self.positional = saved;
+        if self.flow == Flow::Return {
+            self.flow = Flow::Normal;
+            st = self.status;
+        }
+        self.status = st;
+        st
+    }
+
+    /// Runs an external command in the current process. Never returns.
+    pub fn exec_external(&mut self, words: &[String], assigns: &[(String, String)], redirects: &[Redirect]) -> ! {
+        if let Err(e) = self.apply_redirects(redirects) {
+            self.error(&e);
+            sys::exit(1);
+        }
+        let name = &words[0];
+        let Some(path) = self.find_in_path(name) else {
+            self.error(&format!("{}: not found", name));
+            sys::exit(127);
+        };
+        let env = self.environment(assigns);
+        let err = sys::execve(&path, words, &env);
+        match err.raw_os_error() {
+            Some(libc::ENOEXEC) => {
+                // A file without a #! line is a shell script by tradition;
+                // run it with this same shell.
+                let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/bin/sh".into());
+                let mut argv = vec![me.clone(), path.clone()];
+                argv.extend(words[1..].iter().cloned());
+                let err = sys::execve(&me, &argv, &env);
+                self.error(&format!("{}: {}", name, sys::strerror(&err)));
+                sys::exit(126);
+            }
+            Some(libc::ENOENT) => {
+                self.error(&format!("{}: not found", name));
+                sys::exit(127);
+            }
+            _ => {
+                self.error(&format!("{}: {}", name, sys::strerror(&err)));
+                sys::exit(126);
+            }
+        }
+    }
+
+    /// Runs a command found by name, skipping functions (for `command`).
+    pub fn run_command_no_functions(&mut self, words: &[String]) -> i32 {
+        if let Some(b) = self.builtin(&words[0]) {
+            return (b.run)(self, words);
+        }
+        match sys::fork() {
+            Ok(0) => {
+                self.enter_child();
+                self.exec_external(words, &[], &[]);
+            }
+            Ok(pid) => sys::wait_pid(pid),
+            Err(e) => {
+                self.error(&format!("cannot fork: {}", sys::strerror(&e)));
+                2
+            }
+        }
+    }
+}
+
+fn quote_for_trace(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}

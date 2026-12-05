@@ -1,0 +1,405 @@
+use flesh_exec::{parse_number, sys, Shell};
+
+use crate::usage;
+
+/// Interprets backslash escapes. Returns false when `\c` asked to stop
+/// all further output.
+fn unescape_into(s: &str, out: &mut String, octal_needs_zero: bool) -> bool {
+    let c: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '\\' || i + 1 >= c.len() {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match c[i] {
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'c' => return false,
+            'e' => out.push('\x1b'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            '\\' => out.push('\\'),
+            d if d.is_digit(8) && (!octal_needs_zero || d == '0') => {
+                // echo uses \0nnn, printf formats use \nnn.
+                let start = if octal_needs_zero { i + 1 } else { i };
+                let mut v = 0u32;
+                let mut j = start;
+                while j < c.len() && j < start + 3 && c[j].is_digit(8) {
+                    v = v * 8 + c[j].to_digit(8).unwrap();
+                    j += 1;
+                }
+                out.push(char::from_u32(v).unwrap_or('?'));
+                i = j;
+                continue;
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// XSI echo, like dash: escapes are always interpreted and only `-n` is an
+/// option. Scripts written for /bin/sh on Debian-like systems rely on it.
+pub fn echo(sh: &mut Shell, args: &[String]) -> i32 {
+    let mut args = &args[1..];
+    let mut newline = true;
+    if args.first().map(String::as_str) == Some("-n") {
+        newline = false;
+        args = &args[1..];
+    }
+    let mut out = String::new();
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if !unescape_into(a, &mut out, true) {
+            sh.out(&out);
+            return 0;
+        }
+    }
+    if newline {
+        out.push('\n');
+    }
+    if sh.out(&out) {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn printf(sh: &mut Shell, args: &[String]) -> i32 {
+    let Some(fmt) = args.get(1) else {
+        return usage(sh, "printf", "usage: printf format [arguments]");
+    };
+    let fmt: Vec<char> = fmt.chars().collect();
+    let mut rest = &args[2..];
+    let mut out = String::new();
+    let mut st = 0;
+    loop {
+        let consumed_before = rest.len();
+        let mut i = 0;
+        while i < fmt.len() {
+            let ch = fmt[i];
+            if ch == '\\' {
+                let mut j = i + 1;
+                // Escape length: one char, or up to three octal digits.
+                if j < fmt.len() && fmt[j].is_digit(8) {
+                    while j < fmt.len() && j < i + 4 && fmt[j].is_digit(8) {
+                        j += 1;
+                    }
+                } else {
+                    j = (j + 1).min(fmt.len());
+                }
+                let esc: String = fmt[i..j].iter().collect();
+                if !unescape_into(&esc, &mut out, false) {
+                    sh.out(&out);
+                    return st;
+                }
+                i = j;
+                continue;
+            }
+            if ch != '%' {
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if fmt.get(i) == Some(&'%') {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            let mut spec = String::from("%");
+            while i < fmt.len() && "-+ #0".contains(fmt[i]) {
+                spec.push(fmt[i]);
+                i += 1;
+            }
+            let take_num = |i: &mut usize, spec: &mut String, rest: &mut &[String]| {
+                if fmt.get(*i) == Some(&'*') {
+                    let v = rest.first().and_then(|a| parse_number(a)).unwrap_or(0);
+                    *rest = rest.get(1..).unwrap_or(&[]);
+                    spec.push_str(&v.to_string());
+                    *i += 1;
+                } else {
+                    while *i < fmt.len() && fmt[*i].is_ascii_digit() {
+                        spec.push(fmt[*i]);
+                        *i += 1;
+                    }
+                }
+            };
+            take_num(&mut i, &mut spec, &mut rest);
+            if fmt.get(i) == Some(&'.') {
+                spec.push('.');
+                i += 1;
+                take_num(&mut i, &mut spec, &mut rest);
+            }
+            let Some(&conv) = fmt.get(i) else {
+                out.push_str(&spec);
+                break;
+            };
+            i += 1;
+            let arg = rest.first().cloned();
+            if arg.is_some() {
+                rest = &rest[1..];
+            }
+            let arg_s = arg.clone().unwrap_or_default();
+            match conv {
+                's' => out.push_str(&pad(&spec, &arg_s)),
+                'b' => {
+                    let mut tmp = String::new();
+                    let go_on = unescape_into(&arg_s, &mut tmp, true);
+                    out.push_str(&pad(&spec, &tmp));
+                    if !go_on {
+                        sh.out(&out);
+                        return st;
+                    }
+                }
+                'c' => out.push_str(&pad(&spec, &arg_s.chars().next().map(String::from).unwrap_or_default())),
+                'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
+                    let v = if arg_s.is_empty() {
+                        0
+                    } else if let Some(q) = arg_s.strip_prefix('\'').or_else(|| arg_s.strip_prefix('"')) {
+                        // POSIX: a leading quote means "the character's code".
+                        q.chars().next().map(|c| c as i64).unwrap_or(0)
+                    } else {
+                        match parse_number(&arg_s) {
+                            Some(v) => v,
+                            None => {
+                                sh.error(&format!("printf: {}: invalid number", arg_s));
+                                st = 1;
+                                0
+                            }
+                        }
+                    };
+                    out.push_str(&format_int(&spec, conv, v));
+                }
+                other => {
+                    sh.error(&format!("printf: %{}: invalid directive", other));
+                    return 1;
+                }
+            }
+        }
+        // The format is reused while arguments remain, but only if it
+        // consumed any; otherwise this would loop forever.
+        if rest.is_empty() || rest.len() == consumed_before {
+            break;
+        }
+    }
+    sh.out(&out);
+    st
+}
+
+struct Spec {
+    left: bool,
+    zero: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: usize,
+    precision: Option<usize>,
+}
+
+fn parse_spec(spec: &str) -> Spec {
+    let mut s = Spec { left: false, zero: false, plus: false, space: false, alt: false, width: 0, precision: None };
+    let body = &spec[1..];
+    let mut chars = body.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            '-' => s.left = true,
+            '0' => s.zero = true,
+            '+' => s.plus = true,
+            ' ' => s.space = true,
+            '#' => s.alt = true,
+            _ => break,
+        }
+        chars.next();
+    }
+    let rest: String = chars.collect();
+    let (w, p) = match rest.split_once('.') {
+        Some((w, p)) => (w, Some(p)),
+        None => (rest.as_str(), None),
+    };
+    s.width = w.trim_start_matches('-').parse().unwrap_or(0);
+    if w.starts_with('-') {
+        s.left = true;
+    }
+    s.precision = p.map(|p| p.parse().unwrap_or(0));
+    s
+}
+
+fn pad(spec: &str, text: &str) -> String {
+    let s = parse_spec(spec);
+    let text: String = match s.precision {
+        Some(p) => text.chars().take(p).collect(),
+        None => text.to_string(),
+    };
+    let len = text.chars().count();
+    if len >= s.width {
+        return text;
+    }
+    let fill = " ".repeat(s.width - len);
+    if s.left {
+        text + &fill
+    } else {
+        fill + &text
+    }
+}
+
+fn format_int(spec: &str, conv: char, v: i64) -> String {
+    let s = parse_spec(spec);
+    let (neg, mag) = (v < 0 && matches!(conv, 'd' | 'i'), v.unsigned_abs());
+    let mut digits = match conv {
+        'o' => format!("{:o}", if matches!(conv, 'd' | 'i') { mag } else { v as u64 }),
+        'x' => format!("{:x}", v as u64),
+        'X' => format!("{:X}", v as u64),
+        'u' => format!("{}", v as u64),
+        _ => format!("{}", mag),
+    };
+    if let Some(p) = s.precision {
+        while digits.len() < p {
+            digits.insert(0, '0');
+        }
+    }
+    let prefix = if neg {
+        "-"
+    } else if s.plus && matches!(conv, 'd' | 'i') {
+        "+"
+    } else if s.space && matches!(conv, 'd' | 'i') {
+        " "
+    } else if s.alt && conv == 'x' && v != 0 {
+        "0x"
+    } else if s.alt && conv == 'X' && v != 0 {
+        "0X"
+    } else if s.alt && conv == 'o' && !digits.starts_with('0') {
+        "0"
+    } else {
+        ""
+    };
+    let len = prefix.len() + digits.len();
+    if len >= s.width {
+        return format!("{}{}", prefix, digits);
+    }
+    let fill = s.width - len;
+    if s.left {
+        format!("{}{}{}", prefix, digits, " ".repeat(fill))
+    } else if s.zero && s.precision.is_none() {
+        format!("{}{}{}", prefix, "0".repeat(fill), digits)
+    } else {
+        format!("{}{}{}", " ".repeat(fill), prefix, digits)
+    }
+}
+
+pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
+    let mut raw = false;
+    let mut names: Vec<String> = Vec::new();
+    for a in &args[1..] {
+        match a.as_str() {
+            "-r" if names.is_empty() => raw = true,
+            _ => names.push(a.clone()),
+        }
+    }
+    if names.is_empty() {
+        names.push("REPLY".into());
+    }
+    // One byte at a time: whatever follows the line belongs to the next
+    // command reading the same input, e.g. the rest of a script on stdin.
+    let mut line: Vec<u8> = Vec::new();
+    // Tracks which bytes came from a backslash escape: they must not split.
+    let mut protected: Vec<bool> = Vec::new();
+    let mut got_newline = false;
+    let mut byte = [0u8; 1];
+    let mut escape = false;
+    loop {
+        match sys::read(0, &mut byte) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return 130,
+            Err(_) => break,
+        }
+        let b = byte[0];
+        if escape {
+            escape = false;
+            if b != b'\n' {
+                line.push(b);
+                protected.push(true);
+            }
+            continue;
+        }
+        if b == b'\\' && !raw {
+            escape = true;
+            continue;
+        }
+        if b == b'\n' {
+            got_newline = true;
+            break;
+        }
+        line.push(b);
+        protected.push(false);
+    }
+    let text = String::from_utf8_lossy(&line).into_owned();
+    // Map protection flags from bytes to chars.
+    let mut prot_chars = Vec::new();
+    let mut bi = 0;
+    for ch in text.chars() {
+        prot_chars.push(protected.get(bi).copied().unwrap_or(false));
+        bi += ch.len_utf8();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let ifs = sh.ifs();
+    let is_ifs = |i: usize| !prot_chars[i] && ifs.contains(chars[i]);
+    let is_ws = |i: usize| is_ifs(i) && matches!(chars[i], ' ' | '\t' | '\n');
+
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < chars.len() && is_ws(i) {
+        i += 1;
+    }
+    for n in 0..names.len() {
+        if n == names.len() - 1 {
+            // The last variable gets the rest of the line, minus trailing
+            // IFS whitespace.
+            let mut end = chars.len();
+            while end > i && is_ws(end - 1) {
+                end -= 1;
+            }
+            values.push(chars[i..end].iter().collect::<String>());
+            break;
+        }
+        let start = i;
+        while i < chars.len() && !is_ifs(i) {
+            i += 1;
+        }
+        values.push(chars[start..i].iter().collect::<String>());
+        while i < chars.len() && is_ws(i) {
+            i += 1;
+        }
+        if i < chars.len() && is_ifs(i) {
+            i += 1;
+            while i < chars.len() && is_ws(i) {
+                i += 1;
+            }
+        }
+    }
+    for (n, name) in names.iter().enumerate() {
+        let v = values.get(n).cloned().unwrap_or_default();
+        if let Err(e) = sh.set_var(name, &v) {
+            sh.error(&format!("read: {}", e.0));
+            return 2;
+        }
+    }
+    if got_newline {
+        0
+    } else {
+        1
+    }
+}
