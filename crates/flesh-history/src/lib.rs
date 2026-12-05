@@ -19,6 +19,13 @@
 //! Every shell appends whole records under an exclusive `flock` and reads
 //! what others appended since its last look, so commands typed in one
 //! terminal show up in all others at their next prompt.
+//!
+//! The lock lives on a separate `history.lock` file, never on the log:
+//! compaction replaces the log with `rename`, and a lock held on the old
+//! file would not stop a writer that opened it a moment earlier from
+//! appending to the replaced, unlinked copy, losing its command. With the
+//! lock elsewhere, a writer opens the log by name only after it holds the
+//! lock, so it always appends to the current file.
 
 mod crc;
 
@@ -88,7 +95,7 @@ impl History {
         // and paths that are nobody else's business.
         OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
         if format == Format::Binary && std::fs::metadata(path)?.len() > COMPACT_AT {
-            let _ = h.compact();
+            let _ = h.compact(false);
         }
         h.sync();
         Ok(h)
@@ -154,12 +161,13 @@ impl History {
         if entry.command.trim().is_empty() {
             return Ok(());
         }
+        let _lock = self.lock()?;
         let mut f = OpenOptions::new().append(true).open(&self.path)?;
-        let _lock = Lock::new(&f);
         // Read what others wrote first, so our offset can simply move past
         // our own record afterwards.
         self.sync();
-        let len = f.metadata()?.len();
+        let meta = f.metadata()?;
+        let len = meta.len();
         let bytes = match self.format {
             Format::Binary => {
                 let mut b = Vec::new();
@@ -172,7 +180,7 @@ impl History {
             Format::Text => format!("{}\n", entry.command).into_bytes(),
         };
         f.write_all(&bytes)?;
-        if self.offset == len {
+        if self.inode == meta.ino() && self.offset == len {
             self.offset += bytes.len() as u64;
             if self.format == Format::Text {
                 for line in entry.command.lines() {
@@ -191,11 +199,32 @@ impl History {
         self.commands.clear();
     }
 
+    /// The lock that serialises writers and compaction (see the module
+    /// documentation for why it is not the log itself). A plain text
+    /// HISTFILE is never replaced, so it can lock itself and no extra file
+    /// appears next to it.
+    fn lock(&self) -> std::io::Result<Lock> {
+        let path = match self.format {
+            Format::Binary => {
+                let mut p = self.path.clone().into_os_string();
+                p.push(".lock");
+                PathBuf::from(p)
+            }
+            Format::Text => self.path.clone(),
+        };
+        let f = OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+        Ok(Lock::new(f))
+    }
+
     /// Rewrites the log keeping only the latest use of each command.
-    fn compact(&mut self) -> std::io::Result<()> {
-        let f = OpenOptions::new().append(true).open(&self.path)?;
-        let _lock = Lock::new(&f);
+    /// Unless forced, it is skipped when another shell compacted the log
+    /// while this one waited for the lock.
+    fn compact(&mut self, force: bool) -> std::io::Result<()> {
+        let _lock = self.lock()?;
         let data = std::fs::read(&self.path)?;
+        if !force && (data.len() as u64) <= COMPACT_AT {
+            return Ok(());
+        }
         let (entries, _) = decode(&data, true);
         let mut last: HashMap<&str, usize> = HashMap::new();
         for (i, e) in entries.iter().enumerate() {
@@ -208,14 +237,24 @@ impl History {
         for &i in &keep[start..] {
             out.extend_from_slice(&encode(&entries[i]));
         }
-        let tmp = self.path.with_extension("tmp");
+        let mut tmp = self.path.clone().into_os_string();
+        tmp.push(format!(".tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
         {
             let mut t = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
             t.write_all(&out)?;
             t.sync_all()?;
         }
         // rename is atomic: other shells see either the old or the new log.
-        std::fs::rename(&tmp, &self.path)
+        std::fs::rename(&tmp, &self.path)?;
+        // Make the rename itself survive a crash, or the old log could
+        // come back after a reboot.
+        if let Some(dir) = self.path.parent() {
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
     }
 
     /// The best completion for what the user is typing, from commands that
@@ -255,19 +294,24 @@ impl History {
     }
 }
 
-struct Lock(i32);
+/// An exclusive flock, released (with the file) on drop.
+struct Lock(File);
 
 impl Lock {
-    fn new(f: &File) -> Lock {
-        let fd = f.as_raw_fd();
-        unsafe { libc::flock(fd, libc::LOCK_EX) };
-        Lock(fd)
+    fn new(f: File) -> Lock {
+        loop {
+            let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+            if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        Lock(f)
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        unsafe { libc::flock(self.0, libc::LOCK_UN) };
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -490,7 +534,7 @@ mod tests {
             h.add(entry("same", "/", i)).unwrap();
         }
         h.add(entry("other", "/", 0)).unwrap();
-        h.compact().unwrap();
+        h.compact(true).unwrap();
         h.sync();
         assert_eq!(h.entries().len(), 2);
         assert_eq!(h.commands(), ["same", "other"]);
@@ -506,5 +550,36 @@ mod tests {
         a.sync();
         assert_eq!(a.commands(), ["echo one", "echo two"]);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "echo one\necho two\n");
+    }
+    #[test]
+    fn compaction_never_loses_concurrent_appends() {
+        let p = tmp("race");
+        History::open(&p, Format::Binary).unwrap();
+        let writers: Vec<_> = (0..3)
+            .map(|w| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    let mut h = History::open(&p, Format::Binary).unwrap();
+                    for i in 0..200 {
+                        h.add(entry(&format!("w{}-{}", w, i), "/", 0)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let compactor = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let mut h = History::open(&p, Format::Binary).unwrap();
+                for _ in 0..100 {
+                    h.compact(true).unwrap();
+                }
+            })
+        };
+        for w in writers {
+            w.join().unwrap();
+        }
+        compactor.join().unwrap();
+        let h = History::open(&p, Format::Binary).unwrap();
+        assert_eq!(h.commands().len(), 600, "commands were lost");
     }
 }
