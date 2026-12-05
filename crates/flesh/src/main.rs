@@ -6,7 +6,9 @@ use flesh_exec::{sys, Flow, Options, Shell};
 use flesh_line::{Editor, ReadResult, Request, Theme};
 use flesh_syntax::Parser;
 
+mod dump;
 mod prompt;
+mod startup;
 
 const HELP: &str = "\
 usage: flesh [options] [script [args...]]
@@ -17,7 +19,10 @@ usage: flesh [options] [script [args...]]
   -i           force an interactive shell
   -o name      turn on an option (see `set -o`)
   -aefnuvxC    the usual single-letter shell options
+  -l, --login  run as a login shell (read /etc/profile and ~/.profile)
   --posix      strict POSIX mode (also when started as `sh`)
+  --dump-history [file]
+               print the history log record by record
   --version    print the version
   --help       print this help
 ";
@@ -28,10 +33,11 @@ struct Args {
     rest: Vec<String>,
     stdin: bool,
     interactive: bool,
+    login: bool,
 }
 
 fn parse_args(sh: &mut Shell, argv: &[String]) -> Result<Args, String> {
-    let mut a = Args { command: None, script: None, rest: Vec::new(), stdin: false, interactive: false };
+    let mut a = Args { command: None, script: None, rest: Vec::new(), stdin: false, interactive: false, login: false };
     let mut want_command = false;
     let mut i = 1;
     while i < argv.len() {
@@ -42,6 +48,10 @@ fn parse_args(sh: &mut Shell, argv: &[String]) -> Result<Args, String> {
                 break;
             }
             "--posix" => sh.opts.posix = true,
+            "--login" => a.login = true,
+            "--dump-history" => {
+                std::process::exit(dump::dump_history(argv.get(i + 1).map(String::as_str)));
+            }
             "--version" => {
                 println!("flesh {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
@@ -57,6 +67,7 @@ fn parse_args(sh: &mut Shell, argv: &[String]) -> Result<Args, String> {
                         'c' => want_command = true,
                         's' => a.stdin = true,
                         'i' => a.interactive = true,
+                        'l' => a.login = true,
                         'o' => {
                             i += 1;
                             let name = argv.get(i).ok_or("-o: option name expected")?;
@@ -390,6 +401,8 @@ fn main() {
         }
     };
 
+    let login = args.login || invoked.starts_with('-');
+
     if let Some(cmd) = args.command {
         let mut rest = args.rest.into_iter();
         if let Some(name) = rest.next() {
@@ -397,6 +410,7 @@ fn main() {
         }
         sh.positional = rest.collect();
         sh.opts.interactive = args.interactive;
+        startup::run(&mut sh, login);
         sh.run_source(&cmd);
     } else if let Some(script) = args.script {
         let src = match std::fs::read(&script) {
@@ -408,6 +422,7 @@ fn main() {
         };
         sh.arg0 = script;
         sh.positional = args.rest;
+        startup::run(&mut sh, login);
         sh.run_source(&src);
     } else {
         sh.positional = args.rest;
@@ -422,6 +437,7 @@ fn main() {
             sh.init_job_control();
             sys::catch_signal(libc::SIGWINCH);
         }
+        startup::run(&mut sh, login);
         if interactive && sys::isatty(0) && sys::isatty(2) {
             run_editor(&mut sh);
         } else {

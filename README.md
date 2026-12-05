@@ -53,6 +53,8 @@ flesh -c 'echo hello'         # run a command string
 some-command | flesh -s       # read commands from standard input
 flesh -e -x script.sh         # with the usual options (exit on error, trace)
 flesh --posix                 # strict POSIX mode
+flesh -l                      # login shell (also when started as "-flesh")
+flesh --dump-history          # show what the history file contains
 flesh --help
 ```
 
@@ -128,6 +130,11 @@ each command ran and whether it worked, which is what makes suggestions
 smart. If you prefer a plain text file that other tools can read, set
 `HISTFILE`, for example `HISTFILE=~/.flesh_history`; that file keeps only
 the commands.
+
+To see exactly what is stored, run `flesh --dump-history`. It prints one
+line per command with its time, duration, exit status, session and
+directory, and points out damaged or half-written records. Give it a path
+to inspect another file: `flesh --dump-history /path/to/history`.
 
 ### Suggestions
 
@@ -215,25 +222,31 @@ work yet:
 
 ## Configuration
 
-Not yet. flesh will read a single `~/.fleshrc` written in the shell language
-itself, so you can use conditions and functions in your settings:
+Interactive flesh reads `~/.fleshrc` at startup. It is an ordinary shell
+script, so conditions, functions and variables all work. The first time
+you start flesh, it creates this file with every option commented out;
+uncomment what you want:
 
 ```sh
 set -o highlight
 set -o suggest
-
-prompt left  cwd git status
-prompt right duration:min=2s
+color command green
+PS1='\e[32m\u@\h\e[0m \w \$ '
 
 if [ -n "$SSH_CONNECTION" ]; then
-    prompt left host cwd git status
+    PS1='\h \w \$ '
 fi
 ```
 
-This is a preview of the plan; `prompt` does not exist yet. Until
-`~/.fleshrc` is read automatically, put `set -o highlight`,
-`set -o suggest` and your `color` settings in a file and load it with
-`. file`.
+Startup order:
+
+1. login shells (`flesh -l`, or started as `-flesh` by `login`):
+   `/etc/profile`, then `~/.profile`
+2. interactive shells: the file named by `$ENV`, if set
+3. interactive shells, except in strict POSIX mode: `~/.fleshrc`
+
+Scripts and `flesh -c` never read `~/.fleshrc`, so your settings cannot
+change how scripts behave.
 
 ## Reporting problems
 

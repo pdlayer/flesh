@@ -328,41 +328,81 @@ fn decode_payload(p: &[u8]) -> Option<Entry> {
     })
 }
 
-/// Decodes complete records; returns them and how many bytes they used.
-/// A record still being written by another shell is left for next time.
-fn decode(data: &[u8], at_start: bool) -> (Vec<Entry>, usize) {
+/// What a scan of the log found at each position, for reading and for
+/// `flesh --dump-history`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Record { offset: u64, entry: Entry },
+    /// Checksum mismatch: the record was damaged and is skipped.
+    BadChecksum { offset: u64, len: usize },
+    /// Checksum fine but the fields inside do not parse.
+    BadPayload { offset: u64, len: usize },
+    /// A length no record can have; the rest of the file is unreadable.
+    Corrupt { offset: u64, remaining: usize },
+    /// The last record is incomplete, usually because a shell is writing it
+    /// right now.
+    Partial { offset: u64, have: usize, need: usize },
+    /// The file does not start with the flesh header.
+    NotHistory,
+}
+
+/// Walks the records in `data`, which starts at file offset `base`.
+/// Returns what it found and how many bytes are complete records.
+pub fn scan(data: &[u8], base: u64) -> (Vec<Item>, usize) {
     let mut pos = 0;
-    if at_start {
+    let mut out = Vec::new();
+    if base == 0 {
         if data.len() < MAGIC.len() {
-            return (Vec::new(), 0);
+            return (out, 0);
         }
         if &data[..MAGIC.len()] != MAGIC {
-            // Not our format: ignore the file rather than misread it.
-            return (Vec::new(), data.len());
+            // Not our format: report it rather than misread it.
+            out.push(Item::NotHistory);
+            return (out, data.len());
         }
         pos = MAGIC.len();
     }
-    let mut out = Vec::new();
     while pos + 8 <= data.len() {
+        let offset = base + pos as u64;
         let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
         if len > MAX_RECORD {
-            // Corrupt length: nothing after this point can be trusted.
-            pos = data.len();
-            break;
+            out.push(Item::Corrupt { offset, remaining: data.len() - pos });
+            return (out, data.len());
         }
         if pos + 8 + len > data.len() {
-            break;
+            out.push(Item::Partial { offset, have: data.len() - pos, need: 8 + len });
+            return (out, pos);
         }
         let payload = &data[pos + 8..pos + 8 + len];
-        if crc::crc32(payload) == crc {
-            if let Some(e) = decode_payload(payload) {
-                out.push(e);
+        out.push(if crc::crc32(payload) != crc {
+            Item::BadChecksum { offset, len }
+        } else {
+            match decode_payload(payload) {
+                Some(entry) => Item::Record { offset, entry },
+                None => Item::BadPayload { offset, len },
             }
-        }
+        });
         pos += 8 + len;
     }
+    if pos < data.len() {
+        out.push(Item::Partial { offset: base + pos as u64, have: data.len() - pos, need: 8 });
+    }
     (out, pos)
+}
+
+/// Decodes complete records; returns them and how many bytes they used.
+/// A record still being written by another shell is left for next time.
+fn decode(data: &[u8], at_start: bool) -> (Vec<Entry>, usize) {
+    let (items, used) = scan(data, if at_start { 0 } else { 1 });
+    let entries = items
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Record { entry, .. } => Some(entry),
+            _ => None,
+        })
+        .collect();
+    (entries, used)
 }
 
 fn decode_text(data: &[u8]) -> (Vec<Entry>, usize) {
@@ -421,6 +461,11 @@ mod tests {
         let (entries, used) = decode(&data, true);
         assert_eq!(entries.iter().map(|e| e.command.as_str()).collect::<Vec<_>>(), ["good"]);
         assert_eq!(used, full - tail.len());
+        let (items, _) = scan(&data, 0);
+        assert!(matches!(items[1], Item::BadChecksum { .. }));
+        assert!(matches!(items[2], Item::Partial { .. }));
+        let (items, _) = scan(b"not a history file", 0);
+        assert_eq!(items, [Item::NotHistory]);
     }
 
     #[test]
