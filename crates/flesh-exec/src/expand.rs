@@ -400,14 +400,57 @@ impl Shell {
     pub(crate) fn expand_regex(&mut self, w: &Word) -> Result<String> {
         let mut buf = Buf::default();
         self.expand_parts(&w.parts, false, false, false, &mut buf)?;
+        let chars: Vec<Ch> = buf.pieces.iter().filter_map(|p| if let Piece::Ch(c) = p { Some(*c) } else { None }).collect();
         let mut out = String::new();
-        for p in &buf.pieces {
-            if let Piece::Ch(ch) = p {
-                if ch.quoted && ".[]()*+?{}|^$\\".contains(ch.c) {
+        // Inside a bracket expression a backslash is an ordinary member, so
+        // a quoted character there (`[\]\[a-z]` in bash-completion) is
+        // passed as a marked literal instead of a backslash escape.
+        let mut in_bracket = false;
+        let mut members = 0;
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if in_bracket {
+                if ch.quoted {
+                    out.push(crate::regex::LITERAL_MARK);
+                    out.push(ch.c);
+                    members += 1;
+                } else if ch.c == ']' && members > 0 {
+                    in_bracket = false;
+                    out.push(']');
+                } else if ch.c == '^' && members == 0 && out.ends_with('[') {
+                    out.push('^');
+                } else if ch.c == '[' && chars.get(i + 1).is_some_and(|n| !n.quoted && matches!(n.c, ':' | '.' | '=')) {
+                    // [:class:] and friends: copy through the closing `:]`.
+                    let kind = chars[i + 1].c;
+                    out.push('[');
+                    out.push(kind);
+                    i += 2;
+                    while i < chars.len() {
+                        out.push(chars[i].c);
+                        if chars[i].c == ']' && out.ends_with(&format!("{}]", kind)) && out.len() > 3 {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    members += 1;
+                } else {
+                    out.push(ch.c);
+                    members += 1;
+                }
+            } else if ch.quoted {
+                if ".[]()*+?{}|^$\\".contains(ch.c) {
                     out.push('\\');
                 }
                 out.push(ch.c);
+            } else {
+                if ch.c == '[' {
+                    in_bracket = true;
+                    members = 0;
+                }
+                out.push(ch.c);
             }
+            i += 1;
         }
         Ok(out)
     }

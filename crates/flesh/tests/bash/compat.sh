@@ -32,3 +32,7 @@ inner() { local r; up r set-by-inner; }
 outer() { local r=orig; inner; echo "outer sees [$r]"; }
 outer
 sigs=(SIGHUP SIGINT); compgen -W '"${sigs[@]#SIG}"' -- I
+if [[ 'x]' =~ [\]] ]]; then echo re-escaped-bracket; fi
+if [[ 'a[' =~ a[\]\[b] ]]; then echo re-escaped-bracket2; fi
+line='  -A, --catenate, --concatenate   append'
+[[ $line =~ ^[[:blank:]]{1,10}(((,[[:blank:]])?(--?([\]\[a-zA-Z0-9?=-]+))(,[[:space:]])?)+).*$ ]] && echo "help [${BASH_REMATCH[1]}]"

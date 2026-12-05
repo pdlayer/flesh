@@ -23,6 +23,12 @@ enum Item {
     Named(String),
 }
 
+/// Marks the next character of a bracket expression as a plain member.
+/// `[[ =~ ]]` uses it for characters the user quoted or escaped, which
+/// bash treats as literal even inside `[...]`. A private-use character, so
+/// it never comes from real text.
+pub const LITERAL_MARK: char = '\u{F8FF}';
+
 pub struct Regex {
     root: Node,
     groups: usize,
@@ -120,6 +126,7 @@ impl P<'_> {
     }
 
     fn bracket(&mut self) -> Result<Node, String> {
+        // Marked literals from `[[ =~ ]]` (see LITERAL_MARK) count as members.
         let neg = self.c.get(self.i) == Some(&'^');
         if neg {
             self.i += 1;
@@ -133,7 +140,21 @@ impl P<'_> {
                 break;
             }
             first = false;
-            if c == '[' && self.c.get(self.i + 1) == Some(&':') {
+            let c = if c == LITERAL_MARK {
+                self.i += 1;
+                *self.c.get(self.i).ok_or("missing ]")?
+            } else if c == '[' && self.c.get(self.i + 1) == Some(&':') {
+                let rest: String = self.c[self.i + 2..].iter().collect();
+                if let Some(end) = rest.find(":]") {
+                    items.push(Item::Named(rest[..end].to_string()));
+                    self.i += 2 + rest[..end].chars().count() + 2;
+                    continue;
+                }
+                c
+            } else {
+                c
+            };
+            if false {
                 let rest: String = self.c[self.i + 2..].iter().collect();
                 if let Some(end) = rest.find(":]") {
                     items.push(Item::Named(rest[..end].to_string()));

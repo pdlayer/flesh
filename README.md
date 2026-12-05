@@ -402,6 +402,8 @@ script does:
 - `unset` of a variable that is local to a calling function removes that
   local, so the caller's value shows again, as in bash (the "upvars"
   trick bash-completion uses to return values)
+- in a `[[ =~ ]]` regex written in place, a backslash-escaped character
+  inside `[...]` is a plain member (`[\]\[a-z]`), as in bash
 - `compgen -W` and `complete -W` expand the word list (quotes, `$var`,
   `"${a[@]}"`, `$(...)`) before splitting it
 
@@ -432,8 +434,6 @@ do, which in rare cases differs from bash's longest match.
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- bash-completion scripts that parse `--help` output (tar, for example)
-  still come back empty in some cases
 - character sets other than UTF-8 and plain ASCII
 
 ## Configuration
