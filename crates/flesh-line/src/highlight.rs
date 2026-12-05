@@ -15,6 +15,8 @@ pub enum Role {
     Path,
     Argument,
     Assignment,
+    /// The grey completion offered from history.
+    Suggestion,
 }
 
 /// One role per character of `src`. Uses the same parser that runs the

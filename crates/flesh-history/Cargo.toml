@@ -1,0 +1,10 @@
+[package]
+name = "flesh-history"
+description = "Command history of the flesh shell: shared binary log with metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true

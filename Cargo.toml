@@ -15,6 +15,7 @@ flesh-exec = { path = "crates/flesh-exec" }
 flesh-builtins = { path = "crates/flesh-builtins" }
 flesh-term = { path = "crates/flesh-term" }
 flesh-line = { path = "crates/flesh-line" }
+flesh-history = { path = "crates/flesh-history" }
 
 [profile.release]
 lto = "thin"

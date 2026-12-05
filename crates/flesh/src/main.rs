@@ -259,10 +259,52 @@ fn run_line(sh: &mut Shell, line: &str, warned: &mut bool) -> bool {
 }
 
 /// The interactive loop on a terminal, with the line editor.
+fn open_history(sh: &mut Shell) {
+    use flesh_history::{Format, History};
+    // HISTFILE means the user wants a plain file other tools can read.
+    let (path, format) = match sh.get_var("HISTFILE").filter(|p| !p.is_empty()) {
+        Some(p) => (std::path::PathBuf::from(p), Format::Text),
+        None => match History::default_path() {
+            Some(p) => (p, Format::Binary),
+            None => return,
+        },
+    };
+    match History::open(&path, format) {
+        Ok(h) => sh.history = Some(h),
+        Err(e) => sh.error(&format!("history: {}: {}", path.display(), e)),
+    }
+}
+
+fn record_history(sh: &mut Shell, line: &str, cwd: String, started: std::time::Instant) {
+    // A leading space keeps a command out of history, as in other shells:
+    // handy for commands with passwords or tokens in them.
+    if line.starts_with(' ') || line.trim().is_empty() {
+        return;
+    }
+    let entry = flesh_history::Entry {
+        command: line.trim_end().to_string(),
+        time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+        duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+        status: sh.status,
+        session: sh.shell_pid as u32,
+        cwd,
+    };
+    if let Some(h) = sh.history.as_mut() {
+        if let Err(e) = h.add(entry) {
+            let msg = format!("history: {}", e);
+            sh.error(&msg);
+        }
+    }
+}
+
 fn run_editor(sh: &mut Shell) {
     let mut editor = Editor::new(0, 2);
     let mut warned = false;
+    open_history(sh);
     loop {
+        if let Some(h) = sh.history.as_mut() {
+            h.sync();
+        }
         sh.notify_jobs();
         sh.run_pending_traps();
         if sh.flow == Flow::Exit {
@@ -291,19 +333,26 @@ fn run_editor(sh: &mut Shell) {
                 p.set_aliases(Rc::clone(&shr.aliases));
                 !matches!(p.parse_all(), Err(e) if e.incomplete)
             };
+            let cwd = shr.get_var("PWD").unwrap_or_default();
+            let suggest = |text: &str| shr.history.as_ref().and_then(|h| h.suggest(text, &cwd));
             let req = Request {
                 prompt: &ps1,
                 continuation: &ps2,
                 is_complete: &complete,
                 highlight: if shr.opts.highlight { Some(&highlight) } else { None },
                 theme: &theme,
+                history: shr.history.as_ref().map(|h| h.commands()).unwrap_or(&[]),
+                suggest: if shr.opts.suggest { Some(&suggest) } else { None },
             };
             editor.read(&req)
         };
         match result {
             Ok(ReadResult::Line(line)) => {
-                editor.add_history(&line);
-                if !run_line(sh, &line, &mut warned) {
+                let cwd = sh.get_var("PWD").unwrap_or_default();
+                let started = std::time::Instant::now();
+                let go_on = run_line(sh, &line, &mut warned);
+                record_history(sh, &line, cwd, started);
+                if !go_on {
                     return;
                 }
             }

@@ -3,6 +3,7 @@
 mod color;
 mod control;
 mod fs;
+mod history;
 mod io;
 mod jobs;
 mod misc;
@@ -54,6 +55,7 @@ pub fn register(sh: &mut Shell) {
         ("alias", opts::alias),
         ("unalias", opts::unalias),
         ("color", color::color),
+        ("history", history::history),
     ];
     for (name, f) in special {
         sh.register_builtin(name, *f, true);

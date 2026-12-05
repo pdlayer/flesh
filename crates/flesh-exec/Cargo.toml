@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 libc.workspace = true
 flesh-syntax.workspace = true
+flesh-history.workspace = true

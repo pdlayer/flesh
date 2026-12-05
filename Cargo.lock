@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "flesh-builtins",
  "flesh-exec",
+ "flesh-history",
  "flesh-line",
  "flesh-syntax",
  "libc",
@@ -27,7 +28,15 @@ dependencies = [
 name = "flesh-exec"
 version = "0.1.0"
 dependencies = [
+ "flesh-history",
  "flesh-syntax",
+ "libc",
+]
+
+[[package]]
+name = "flesh-history"
+version = "0.1.0"
+dependencies = [
  "libc",
 ]
 

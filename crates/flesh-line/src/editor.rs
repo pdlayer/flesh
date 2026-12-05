@@ -1,5 +1,6 @@
-//! The line editor: emacs-style keys, multi-line commands, history,
-//! bracketed paste and live highlighting.
+//! The line editor: emacs-style keys, multi-line commands, history with
+//! prefix browsing and Ctrl+R search, suggestions, bracketed paste and
+//! live highlighting.
 
 use flesh_term::{char_width, columns, str_width, write_all, Key, KeyReader, RawMode};
 
@@ -22,13 +23,23 @@ pub struct Request<'a> {
     pub is_complete: &'a dyn Fn(&str) -> bool,
     pub highlight: Option<&'a dyn Fn(&str) -> Vec<Role>>,
     pub theme: &'a Theme,
+    /// Distinct earlier commands, oldest first.
+    pub history: &'a [String],
+    /// A full command to offer for what has been typed so far.
+    pub suggest: Option<&'a dyn Fn(&str) -> Option<String>>,
 }
 
 pub struct Editor {
     input: i32,
     output: i32,
-    history: Vec<String>,
     kill: String,
+}
+
+struct Search {
+    query: String,
+    /// History index of the current match.
+    found: Option<usize>,
+    original: Vec<char>,
 }
 
 struct State {
@@ -40,23 +51,16 @@ struct State {
     history_pos: usize,
     /// The unfinished line, kept while browsing history.
     edited: Vec<char>,
+    /// Up/Down only show commands starting with what was typed first.
+    prefix: String,
+    /// Rest of the suggested command, shown after the cursor.
+    suggestion: String,
+    search: Option<Search>,
 }
 
 impl Editor {
     pub fn new(input: i32, output: i32) -> Self {
-        Editor { input, output, history: Vec::new(), kill: String::new() }
-    }
-
-    pub fn add_history(&mut self, line: &str) {
-        let line = line.trim_end_matches('\n');
-        if line.trim().is_empty() || self.history.last().map(String::as_str) == Some(line) {
-            return;
-        }
-        self.history.push(line.to_string());
-    }
-
-    pub fn history(&self) -> &[String] {
-        &self.history
+        Editor { input, output, kill: String::new() }
     }
 
     pub fn read(&mut self, req: &Request) -> std::io::Result<ReadResult> {
@@ -68,7 +72,16 @@ impl Editor {
         // Bracketed paste: pasted text arrives marked, so a pasted newline
         // inserts a line instead of running half a command.
         let _ = write_all(self.output, format!("\x1b[?2004h{}", head).as_bytes());
-        let mut st = State { buf: Vec::new(), cursor: 0, cursor_row: 0, history_pos: self.history.len(), edited: Vec::new() };
+        let mut st = State {
+            buf: Vec::new(),
+            cursor: 0,
+            cursor_row: 0,
+            history_pos: req.history.len(),
+            edited: Vec::new(),
+            prefix: String::new(),
+            suggestion: String::new(),
+            search: None,
+        };
         let mut keys = KeyReader::new(self.input);
         self.render(&mut st, tail, req);
         let result = loop {
@@ -93,6 +106,32 @@ impl Editor {
 
     fn handle(&mut self, st: &mut State, key: Key, req: &Request, head: &str, tail: &str) -> Option<ReadResult> {
         let text = |st: &State| st.buf.iter().collect::<String>();
+        let key = match self.handle_search(st, key, req) {
+            Some(k) => k,
+            None => return None,
+        };
+        let at_end = st.cursor == st.buf.len();
+        // Moving right at the end of the line takes the suggestion.
+        if at_end && !st.suggestion.is_empty() {
+            match key {
+                Key::Right | Key::Ctrl('f') | Key::End | Key::Ctrl('e') => {
+                    let s = std::mem::take(&mut st.suggestion);
+                    self.insert(st, &s);
+                    return None;
+                }
+                Key::Alt('f') | Key::CtrlRight => {
+                    let sug: Vec<char> = st.suggestion.chars().collect();
+                    let n = word_right(&sug, 0, is_word);
+                    let part: String = sug[..n].iter().collect();
+                    self.insert(st, &part);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        if !matches!(key, Key::Up | Key::Down | Key::Ctrl('p') | Key::Ctrl('n')) {
+            st.history_pos = req.history.len();
+        }
         match key {
             Key::Enter => {
                 let line = text(st);
@@ -174,13 +213,16 @@ impl Editor {
             }
             Key::Up | Key::Ctrl('p') => {
                 if !move_line(st, -1) {
-                    self.history_step(st, -1);
+                    history_step(st, req.history, -1);
                 }
             }
             Key::Down | Key::Ctrl('n') => {
                 if !move_line(st, 1) {
-                    self.history_step(st, 1);
+                    history_step(st, req.history, 1);
                 }
+            }
+            Key::Ctrl('r') => {
+                st.search = Some(Search { query: String::new(), found: None, original: st.buf.clone() });
             }
             Key::Ctrl('l') => {
                 let _ = write_all(self.output, format!("\x1b[H\x1b[2J{}", head).as_bytes());
@@ -198,32 +240,85 @@ impl Editor {
         }
     }
 
-    fn history_step(&mut self, st: &mut State, dir: isize) {
-        let n = self.history.len();
-        let next = st.history_pos as isize + dir;
-        if next < 0 || next as usize > n {
-            return;
+    /// Handles a key while Ctrl+R search is active. Returns the key when
+    /// it ends the search and should also act normally.
+    fn handle_search(&mut self, st: &mut State, key: Key, req: &Request) -> Option<Key> {
+        let Some(search) = st.search.as_mut() else { return Some(key) };
+        let find = |query: &str, before: usize| -> Option<usize> {
+            if query.is_empty() {
+                return None;
+            }
+            req.history[..before.min(req.history.len())].iter().rposition(|c| c.contains(query))
+        };
+        match key {
+            Key::Char(c) => {
+                search.query.push(c);
+                search.found = find(&search.query, req.history.len());
+            }
+            Key::Backspace => {
+                search.query.pop();
+                search.found = find(&search.query, req.history.len());
+            }
+            Key::Ctrl('r') => {
+                let before = search.found.unwrap_or(req.history.len());
+                if let Some(i) = find(&search.query, before) {
+                    search.found = Some(i);
+                }
+            }
+            Key::Ctrl('c') | Key::Ctrl('g') | Key::Esc => {
+                st.buf = search.original.clone();
+                st.cursor = st.buf.len();
+                st.search = None;
+                return None;
+            }
+            other => {
+                st.search = None;
+                st.cursor = st.buf.len();
+                return Some(other);
+            }
         }
-        if st.history_pos == n {
-            st.edited = st.buf.clone();
-        }
-        st.history_pos = next as usize;
-        st.buf = if st.history_pos == n { st.edited.clone() } else { self.history[st.history_pos].chars().collect() };
-        st.cursor = st.buf.len();
+        let (buf, cursor) = match search.found {
+            Some(i) => {
+                let cmd = &req.history[i];
+                let at = cmd.find(search.query.as_str()).map_or(0, |b| cmd[..b].chars().count());
+                (cmd.chars().collect(), at)
+            }
+            None => (search.original.clone(), search.original.len()),
+        };
+        st.buf = buf;
+        st.cursor = cursor;
+        None
     }
 
     /// Draws the final state with the cursor at the end and moves on.
     fn finish(&mut self, st: &mut State, tail: &str, req: &Request, after: &str) {
         st.cursor = st.buf.len();
-        self.render(st, tail, req);
+        st.search = None;
+        let quiet = Request { suggest: None, ..*req };
+        self.render(st, tail, &quiet);
         let _ = write_all(self.output, after.as_bytes());
     }
 
     fn render(&mut self, st: &mut State, prompt: &str, req: &Request) {
+        let search_prompt;
+        let prompt = match &st.search {
+            Some(s) => {
+                let state = if s.found.is_some() || s.query.is_empty() { "search" } else { "no match" };
+                search_prompt = format!("({}) `{}`: ", state, s.query);
+                search_prompt.as_str()
+            }
+            None => prompt,
+        };
         let width = columns(self.output).max(2);
         let pw = str_width(prompt);
         let cw = str_width(req.continuation);
         let text: String = st.buf.iter().collect();
+        st.suggestion = match req.suggest {
+            Some(f) if st.search.is_none() && st.cursor == st.buf.len() && !text.trim().is_empty() && !text.contains('\n') => {
+                f(&text).and_then(|full| full.strip_prefix(text.as_str()).map(str::to_string)).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
         let roles = match req.highlight {
             Some(h) if !st.buf.is_empty() => h(&text),
             _ => Vec::new(),
@@ -287,6 +382,25 @@ impl Editor {
             cursor_pos = (row, col);
         }
         out.push_str("\x1b[0m");
+        if !st.suggestion.is_empty() {
+            out.push_str(req.theme.get(Role::Suggestion));
+            for c in st.suggestion.chars() {
+                let w = char_width(c);
+                if col + w > width {
+                    row += 1;
+                    col = 0;
+                }
+                out.push(if (c as u32) < 0x20 { ' ' } else { c });
+                col += w;
+                wrapped = false;
+                if col >= width {
+                    row += 1;
+                    col = 0;
+                    wrapped = true;
+                }
+            }
+            out.push_str("\x1b[0m");
+        }
         // After filling the last column the terminal waits to wrap until
         // the next character; make it wrap now so positions agree.
         if wrapped {
@@ -302,6 +416,38 @@ impl Editor {
         }
         st.cursor_row = crow;
         let _ = write_all(self.output, out.as_bytes());
+    }
+}
+
+/// Walks history; only commands starting with what was typed before the
+/// first Up are shown, so `git` + Up goes straight to git commands.
+fn history_step(st: &mut State, history: &[String], dir: isize) {
+    let n = history.len();
+    if st.history_pos >= n {
+        st.history_pos = n;
+        st.edited = st.buf.clone();
+        st.prefix = st.buf.iter().collect();
+    }
+    let current: String = st.buf.iter().collect();
+    let mut i = st.history_pos as isize;
+    loop {
+        i += dir;
+        if i < 0 {
+            return;
+        }
+        if i as usize >= n {
+            st.history_pos = n;
+            st.buf = st.edited.clone();
+            st.cursor = st.buf.len();
+            return;
+        }
+        let cmd = &history[i as usize];
+        if cmd.starts_with(st.prefix.as_str()) && *cmd != current {
+            st.history_pos = i as usize;
+            st.buf = cmd.chars().collect();
+            st.cursor = st.buf.len();
+            return;
+        }
     }
 }
 

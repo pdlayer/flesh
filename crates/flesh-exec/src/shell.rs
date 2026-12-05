@@ -37,6 +37,8 @@ pub struct Options {
     pub monitor: bool,
     /// Colour the command line while typing (interactive only).
     pub highlight: bool,
+    /// Offer completions from history in grey while typing.
+    pub suggest: bool,
     pub interactive: bool,
     /// Started as `sh` or with `--posix`: no flesh extensions.
     pub posix: bool,
@@ -54,6 +56,7 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("noclobber", Some('C')),
     ("monitor", Some('m')),
     ("highlight", None),
+    ("suggest", None),
 ];
 
 impl Options {
@@ -69,6 +72,7 @@ impl Options {
             "noclobber" => self.noclobber,
             "monitor" => self.monitor,
             "highlight" => self.highlight,
+            "suggest" => self.suggest,
             _ => return None,
         })
     }
@@ -85,6 +89,7 @@ impl Options {
             "noclobber" => &mut self.noclobber,
             "monitor" => &mut self.monitor,
             "highlight" => &mut self.highlight,
+            "suggest" => &mut self.suggest,
             _ => return false,
         };
         *slot = on;
@@ -154,6 +159,8 @@ pub struct Shell {
     pub getopts_optind: String,
     /// Styles set with `color`, by role name.
     pub colors: HashMap<String, String>,
+    /// Command history; only interactive shells have one.
+    pub history: Option<flesh_history::History>,
     pub(crate) functions: HashMap<String, Rc<FunctionDef>>,
     builtins: HashMap<String, Builtin>,
     pub loop_depth: u32,
@@ -193,6 +200,7 @@ impl Shell {
             getopts_pos: 0,
             getopts_optind: String::new(),
             colors: HashMap::new(),
+            history: None,
             functions: HashMap::new(),
             builtins: HashMap::new(),
             loop_depth: 0,

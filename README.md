@@ -11,8 +11,9 @@ flesh aims to be two things at once:
   or frameworks.
 
 > Status: **0.1 / early**. flesh runs scripts and interactive sessions
-> with its own line editor, syntax highlighting and job control.
-> Suggestions, completions and the segment prompt are not there yet. See
+> with its own line editor, syntax highlighting, shared history with
+> suggestions, and job control. Tab completions and the segment prompt
+> are not there yet. See
 > [What works today](#what-works-today).
 
 ## Install
@@ -74,7 +75,8 @@ The POSIX shell language:
 - `trap` for signals and `EXIT`, `getopts`, aliases
 
 Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
-`echo` `eval` `exec` `exit` `export` `false` `fg` `getopts` `jobs` `kill`
+`color` `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts`
+`history` `jobs` `kill`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
 
@@ -93,6 +95,7 @@ flesh has its own line editor with the usual readline keys:
 | `Ctrl+Y` | paste what was last deleted |
 | `Ctrl+T` | swap two characters |
 | `Up` `Down` / `Ctrl+P` `Ctrl+N` | previous / next command from history |
+| `Ctrl+R` | search history |
 | `Ctrl+L` | clear the screen |
 | `Ctrl+C` | drop the line |
 | `Alt+Enter` | new line without running |
@@ -103,7 +106,40 @@ starts a new line instead of running it, and the whole command stays
 editable. Pasted text is inserted as is, even if it contains newlines;
 it only runs when you press Enter.
 
-History is kept for the current session only for now.
+### History
+
+Every command you run is saved and shared between all your open flesh
+windows: a command typed in one terminal is available in the others at
+their next prompt.
+
+- `Up` / `Down` walk through earlier commands. If you typed something
+  first, only commands starting with it are shown: type `git` and press
+  `Up` to go straight to your git commands.
+- `Ctrl+R` searches: type part of a command, `Ctrl+R` again for older
+  matches, `Enter` to run it, any arrow key to edit it, `Ctrl+G` or `Esc`
+  to cancel.
+- Start a command with a space to keep it out of history, for example
+  when it contains a password.
+- `history` lists saved commands, `history 20` the last twenty.
+
+History lives in `~/.local/share/flesh/history` (or under
+`$XDG_DATA_HOME`), readable only by you. It also records where and when
+each command ran and whether it worked, which is what makes suggestions
+smart. If you prefer a plain text file that other tools can read, set
+`HISTFILE`, for example `HISTFILE=~/.flesh_history`; that file keeps only
+the commands.
+
+### Suggestions
+
+```sh
+set -o suggest
+```
+
+As you type, flesh shows in grey how the command could continue, taken
+from your history. It prefers commands you used in the same directory,
+that worked, and that you use often. `Right` or `End` takes the whole
+suggestion, `Alt+F` or `Ctrl+Right` one word of it; just keep typing to
+ignore it.
 
 ### Highlighting
 
@@ -126,7 +162,8 @@ color -r string             # back to the default
 ```
 
 Roles: `command`, `error`, `keyword`, `operator`, `redirect`, `string`,
-`variable`, `substitution`, `comment`, `path`, `argument`, `assignment`.
+`variable`, `substitution`, `comment`, `path`, `argument`, `assignment`,
+`suggest`.
 Styles: the eight colours and their `bright` variants, `#rrggbb`, a
 number from 0 to 255, `bg=colour`, `bold`, `dim`, `italic`, `underline`,
 `reverse`, `none`; combine them with commas.
@@ -168,8 +205,8 @@ output.
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- suggestions, completions (Tab), history search (`Ctrl+R`) and history
-  saved between sessions
+- completions (Tab)
+- `fc`
 - vi editing mode
 - the segment prompt (`prompt left ...`) and `~/.fleshrc`
 - bash features such as `[[ ]]`, arrays and `local`. They will come as
@@ -182,6 +219,7 @@ Not yet. flesh will read a single `~/.fleshrc` written in the shell language
 itself, so you can use conditions and functions in your settings:
 
 ```sh
+set -o highlight
 set -o suggest
 
 prompt left  cwd git status
@@ -192,9 +230,10 @@ if [ -n "$SSH_CONNECTION" ]; then
 fi
 ```
 
-This is a preview of the plan; `set -o suggest` and `prompt` do not exist
-yet. Until `~/.fleshrc` is read automatically, put `set -o highlight` and
-your `color` settings in a file and load it with `. file`.
+This is a preview of the plan; `prompt` does not exist yet. Until
+`~/.fleshrc` is read automatically, put `set -o highlight`,
+`set -o suggest` and your `color` settings in a file and load it with
+`. file`.
 
 ## Reporting problems
 

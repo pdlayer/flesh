@@ -16,6 +16,7 @@ pub const ROLE_NAMES: &[(&str, Role, &str)] = &[
     ("path", Role::Path, "underline"),
     ("argument", Role::Argument, "none"),
     ("assignment", Role::Assignment, "blue"),
+    ("suggest", Role::Suggestion, "brightblack"),
 ];
 
 const COLORS: &[&str] = &["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];

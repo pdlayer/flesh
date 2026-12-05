@@ -12,3 +12,4 @@ flesh-syntax.workspace = true
 flesh-exec.workspace = true
 flesh-builtins.workspace = true
 flesh-line.workspace = true
+flesh-history.workspace = true
