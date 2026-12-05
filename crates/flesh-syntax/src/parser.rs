@@ -47,6 +47,23 @@ pub struct Parser {
     // An alias whose value ends in a blank makes the word after its text
     // an alias candidate too. Holds where that text ends.
     alias_next_from: Option<usize>,
+    // Spans of what the parser recognised, for syntax highlighting.
+    tokens: Option<Vec<(Span, TokenKind)>>,
+}
+
+/// What a piece of source text is, as far as highlighting cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Keyword,
+    Operator,
+    Redirect,
+    Command,
+    Argument,
+    Assignment,
+    String,
+    Variable,
+    Substitution,
+    Comment,
 }
 
 impl Parser {
@@ -58,7 +75,32 @@ impl Parser {
             aliases: Rc::new(HashMap::new()),
             alias_guard: Vec::new(),
             alias_next_from: None,
+            tokens: None,
         }
+    }
+
+    /// A parser that also records token spans for highlighting.
+    pub fn with_tokens(src: &str) -> Self {
+        let mut p = Parser::new(src);
+        p.tokens = Some(Vec::new());
+        p
+    }
+
+    pub fn take_tokens(&mut self) -> Vec<(Span, TokenKind)> {
+        self.tokens.take().unwrap_or_default()
+    }
+
+    fn mark(&mut self, start: usize, end: usize, kind: TokenKind) {
+        if let Some(t) = self.tokens.as_mut() {
+            if end > start {
+                t.push((Span { start, end }, kind));
+            }
+        }
+    }
+
+    fn consume(&mut self, n: usize, kind: TokenKind) {
+        self.mark(self.pos, self.pos + n, kind);
+        self.pos += n;
     }
 
     /// Aliases to apply from the next command on.
@@ -149,11 +191,11 @@ impl Parser {
             self.skip_blanks();
             let background = match self.peek() {
                 Some('&') => {
-                    self.pos += 1;
+                    self.consume(1, TokenKind::Operator);
                     true
                 }
                 Some(';') if self.peek_at(1) != Some(';') => {
-                    self.pos += 1;
+                    self.consume(1, TokenKind::Operator);
                     false
                 }
                 Some('\n') | None => false,
@@ -223,12 +265,14 @@ impl Parser {
                 // A comment can only start where a token can start, which is
                 // exactly where this function is called.
                 Some('#') => {
+                    let start = self.pos;
                     while let Some(c) = self.peek() {
                         if c == '\n' {
                             break;
                         }
                         self.pos += 1;
                     }
+                    self.mark(start, self.pos, TokenKind::Comment);
                 }
                 _ => return,
             }
@@ -282,7 +326,7 @@ impl Parser {
     fn expect_reserved(&mut self, w: &str) -> Result<()> {
         self.skip_space_and_newlines();
         if self.word_at(w) {
-            self.pos += w.chars().count();
+            self.consume(w.chars().count(), TokenKind::Keyword);
             Ok(())
         } else if self.at_end() {
             self.err(format!("unexpected end of file (expecting '{}')", w))
@@ -313,11 +357,11 @@ impl Parser {
             self.skip_blanks();
             let background = match self.peek() {
                 Some('&') => {
-                    self.pos += 1;
+                    self.consume(1, TokenKind::Operator);
                     true
                 }
                 Some(';') if self.peek_at(1) != Some(';') => {
-                    self.pos += 1;
+                    self.consume(1, TokenKind::Operator);
                     false
                 }
                 Some('\n') => {
@@ -342,7 +386,7 @@ impl Parser {
             } else {
                 break;
             };
-            self.pos += 2;
+            self.consume(2, TokenKind::Operator);
             self.skip_space_and_newlines();
             rest.push((op, self.parse_pipeline()?));
         }
@@ -352,7 +396,7 @@ impl Parser {
     fn parse_pipeline(&mut self) -> Result<Pipeline> {
         self.skip_blanks();
         let negated = if self.word_at("!") {
-            self.pos += 1;
+            self.consume(1, TokenKind::Keyword);
             true
         } else {
             false
@@ -361,7 +405,7 @@ impl Parser {
         loop {
             self.skip_blanks();
             if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
-                self.pos += 1;
+                self.consume(1, TokenKind::Operator);
                 self.skip_space_and_newlines();
                 commands.push(self.parse_command()?);
             } else {
@@ -382,9 +426,9 @@ impl Parser {
         match self.peek() {
             None => return self.err("unexpected end of file"),
             Some('(') => {
-                self.pos += 1;
+                self.consume(1, TokenKind::Operator);
                 let body = self.parse_list(&[")"], false)?;
-                self.pos += 1;
+                self.consume(1, TokenKind::Operator);
                 let redirects = self.parse_redirects()?;
                 return Ok(Command::Compound(CompoundCommand::Subshell(body), redirects));
             }
@@ -394,7 +438,7 @@ impl Parser {
         let compound = match self.reserved_here() {
             None => return self.parse_simple(),
             Some("{") => {
-                self.pos += 1;
+                self.consume(1, TokenKind::Keyword);
                 let body = self.parse_list(&["}"], false)?;
                 self.expect_reserved("}")?;
                 CompoundCommand::Brace(body)
@@ -422,7 +466,7 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> Result<CompoundCommand> {
-        self.pos += 2;
+        self.consume(2, TokenKind::Keyword);
         let mut branches = Vec::new();
         let mut otherwise = None;
         loop {
@@ -431,11 +475,11 @@ impl Parser {
             let body = self.parse_list(&["elif", "else", "fi"], false)?;
             branches.push((cond, body));
             if self.word_at("elif") {
-                self.pos += 4;
+                self.consume(4, TokenKind::Keyword);
                 continue;
             }
             if self.word_at("else") {
-                self.pos += 4;
+                self.consume(4, TokenKind::Keyword);
                 otherwise = Some(self.parse_list(&["fi"], false)?);
             }
             self.expect_reserved("fi")?;
@@ -444,7 +488,7 @@ impl Parser {
     }
 
     fn parse_loop(&mut self, kind: LoopKind) -> Result<CompoundCommand> {
-        self.pos += 5;
+        self.consume(5, TokenKind::Keyword);
         let cond = self.parse_list(&["do"], false)?;
         self.expect_reserved("do")?;
         let body = self.parse_list(&["done"], false)?;
@@ -453,7 +497,7 @@ impl Parser {
     }
 
     fn parse_for(&mut self) -> Result<CompoundCommand> {
-        self.pos += 3;
+        self.consume(3, TokenKind::Keyword);
         self.skip_blanks();
         let start = self.pos;
         while let Some(c) = self.peek() {
@@ -464,18 +508,19 @@ impl Parser {
             }
         }
         let var: String = self.s[start..self.pos].iter().collect();
+        self.mark(start, self.pos, TokenKind::Assignment);
         if !is_name(&var) {
             return self.err(format!("bad for loop variable '{}'", var));
         }
         self.skip_space_and_newlines();
         let words = if self.word_at("in") {
-            self.pos += 2;
+            self.consume(2, TokenKind::Keyword);
             let mut words = Vec::new();
             loop {
                 self.skip_blanks();
                 match self.peek() {
                     Some(';') => {
-                        self.pos += 1;
+                        self.consume(1, TokenKind::Operator);
                         break;
                     }
                     Some('\n') => {
@@ -483,7 +528,11 @@ impl Parser {
                         break;
                     }
                     None => return self.err("unexpected end of file"),
-                    _ => words.push(self.parse_word()?),
+                    _ => {
+                        let w = self.parse_word()?;
+                        self.mark(w.span.start, w.span.end, TokenKind::Argument);
+                        words.push(w);
+                    }
                 }
             }
             Some(words)
@@ -500,32 +549,35 @@ impl Parser {
     }
 
     fn parse_case(&mut self) -> Result<CompoundCommand> {
-        self.pos += 4;
+        self.consume(4, TokenKind::Keyword);
         self.skip_blanks();
         let word = self.parse_word()?;
+        self.mark(word.span.start, word.span.end, TokenKind::Argument);
         self.expect_reserved("in")?;
         let mut arms = Vec::new();
         loop {
             self.skip_space_and_newlines();
             if self.word_at("esac") {
-                self.pos += 4;
+                self.consume(4, TokenKind::Keyword);
                 break;
             }
             if self.at_end() {
                 return self.err("unexpected end of file (expecting 'esac')");
             }
             if self.peek() == Some('(') {
-                self.pos += 1;
+                self.consume(1, TokenKind::Operator);
             }
             let mut patterns = Vec::new();
             loop {
                 self.skip_blanks();
-                patterns.push(self.parse_word()?);
+                let w = self.parse_word()?;
+                self.mark(w.span.start, w.span.end, TokenKind::Argument);
+                patterns.push(w);
                 self.skip_blanks();
                 match self.peek() {
-                    Some('|') => self.pos += 1,
+                    Some('|') => self.consume(1, TokenKind::Operator),
                     Some(')') => {
-                        self.pos += 1;
+                        self.consume(1, TokenKind::Operator);
                         break;
                     }
                     _ => return self.unexpected(),
@@ -534,7 +586,7 @@ impl Parser {
             let body = self.parse_list(&[";;", "esac"], true)?;
             arms.push(CaseArm { patterns, body });
             if self.starts_with(";;") {
-                self.pos += 2;
+                self.consume(2, TokenKind::Operator);
             } else {
                 self.expect_reserved("esac")?;
                 break;
@@ -555,12 +607,12 @@ impl Parser {
                         _ => None,
                     };
                     let Some(name) = fname else { return self.unexpected() };
-                    self.pos += 1;
+                    self.consume(1, TokenKind::Operator);
                     self.skip_blanks();
                     if self.peek() != Some(')') {
                         return self.unexpected();
                     }
-                    self.pos += 1;
+                    self.consume(1, TokenKind::Operator);
                     self.skip_space_and_newlines();
                     let body = self.parse_command()?;
                     if !matches!(body, Command::Compound(..)) {
@@ -583,10 +635,14 @@ impl Parser {
             let w = self.parse_word()?;
             if sc.words.is_empty() {
                 if let Some(a) = split_assignment(&w) {
+                    let name_end = w.span.start + a.name.chars().count() + 1;
+                    self.mark(w.span.start, name_end, TokenKind::Assignment);
                     sc.assignments.push(a);
                     continue;
                 }
             }
+            let kind = if sc.words.is_empty() { TokenKind::Command } else { TokenKind::Argument };
+            self.mark(w.span.start, w.span.end, kind);
             sc.words.push(w);
         }
         if sc.words.is_empty() && sc.assignments.is_empty() && sc.redirects.is_empty() {
@@ -627,8 +683,11 @@ impl Parser {
             return Ok(None);
         };
         self.pos += text.len();
+        self.mark(save, self.pos, TokenKind::Redirect);
         self.skip_blanks();
         let word = self.parse_word()?;
+        let kind = if op == RedirOp::HereDoc { TokenKind::String } else { TokenKind::Argument };
+        self.mark(word.span.start, word.span.end, kind);
         let target = if op == RedirOp::HereDoc {
             let (delim, quoted) = heredoc_delimiter(&word);
             self.read_heredoc(&delim, text == "<<-", quoted)?
@@ -708,7 +767,7 @@ impl Parser {
                     Some(n) => {
                         flush(&mut lit, &mut parts);
                         parts.push(WordPart::Quoted(n.to_string()));
-                        self.pos += 2;
+                        self.consume(2, TokenKind::String);
                     }
                     None => {
                         lit.push('\\');
@@ -717,22 +776,27 @@ impl Parser {
                 },
                 '\'' => {
                     flush(&mut lit, &mut parts);
+                    let open = self.pos;
                     self.pos += 1;
                     let begin = self.pos;
                     while self.peek().is_some_and(|c| c != '\'') {
                         self.pos += 1;
                     }
                     if self.at_end() {
+                        self.mark(open, self.pos, TokenKind::String);
                         return self.err("unterminated single quote");
                     }
                     parts.push(WordPart::Quoted(self.s[begin..self.pos].iter().collect()));
                     self.pos += 1;
+                    self.mark(open, self.pos, TokenKind::String);
                 }
                 '"' => {
                     flush(&mut lit, &mut parts);
+                    let open = self.pos;
                     self.pos += 1;
-                    let inner = self.parse_dq_parts(false)?;
-                    parts.push(WordPart::DoubleQuoted(inner));
+                    let inner = self.parse_dq_parts(false);
+                    self.mark(open, self.pos, TokenKind::String);
+                    parts.push(WordPart::DoubleQuoted(inner?));
                 }
                 '$' => match self.parse_dollar()? {
                     Some(p) => {
@@ -822,6 +886,29 @@ impl Parser {
     /// Called with the cursor on `$`. Returns None (without moving) when the
     /// dollar sign is just a literal character.
     fn parse_dollar(&mut self) -> Result<Option<WordPart>> {
+        let start = self.pos;
+        let r = self.parse_dollar_inner();
+        let kind = match &r {
+            Ok(Some(WordPart::Param(_))) => Some(TokenKind::Variable),
+            Ok(Some(WordPart::Arith(_))) => Some(TokenKind::Substitution),
+            Ok(Some(_)) | Err(_) if self.s.get(start + 1) == Some(&'(') => {
+                // `$(` and the closing `)`; the commands inside mark themselves.
+                self.mark(start, start + 2, TokenKind::Substitution);
+                if r.is_ok() {
+                    self.mark(self.pos - 1, self.pos, TokenKind::Substitution);
+                }
+                None
+            }
+            Err(_) => Some(TokenKind::Variable),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            self.mark(start, self.pos, k);
+        }
+        r
+    }
+
+    fn parse_dollar_inner(&mut self) -> Result<Option<WordPart>> {
         match self.peek_at(1) {
             Some('(') if self.peek_at(2) == Some('(') => {
                 self.pos += 3;
@@ -959,6 +1046,13 @@ impl Parser {
     }
 
     fn parse_backtick(&mut self) -> Result<WordPart> {
+        let start = self.pos;
+        let r = self.parse_backtick_inner();
+        self.mark(start, self.pos, TokenKind::Substitution);
+        r
+    }
+
+    fn parse_backtick_inner(&mut self) -> Result<WordPart> {
         self.pos += 1;
         let mut text = String::new();
         loop {
@@ -1104,6 +1198,24 @@ mod tests {
         assert_eq!(words, ["ls", "-F", "-l", "/tmp"]);
         let Command::Simple(sc) = &prog.items[1].and_or.first.commands[0] else { panic!() };
         assert_eq!(sc.words.len(), 2);
+    }
+
+    #[test]
+    fn records_highlight_tokens() {
+        let src = "if true; then x=1 echo \"a $b\" | cat; fi # c";
+        let mut p = Parser::with_tokens(src);
+        p.parse_all().unwrap();
+        let toks = p.take_tokens();
+        let text = |k: TokenKind| -> Vec<String> {
+            toks.iter().filter(|(_, t)| *t == k).map(|(s, _)| src.chars().skip(s.start).take(s.end - s.start).collect()).collect()
+        };
+        assert_eq!(text(TokenKind::Keyword), ["if", "then", "fi"]);
+        assert_eq!(text(TokenKind::Command), ["true", "echo", "cat"]);
+        assert_eq!(text(TokenKind::Assignment), ["x="]);
+        assert_eq!(text(TokenKind::Variable), ["$b"]);
+        assert_eq!(text(TokenKind::String), ["\"a $b\""]);
+        assert_eq!(text(TokenKind::Comment), ["# c"]);
+        assert_eq!(text(TokenKind::Operator), [";", "|", ";"]);
     }
 
     #[test]

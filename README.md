@@ -11,8 +11,8 @@ flesh aims to be two things at once:
   or frameworks.
 
 > Status: **0.1 / early**. flesh runs scripts and interactive sessions
-> with job control. The comfortable parts (line editor, highlighting,
-> suggestions, prompt) are not there yet. See
+> with its own line editor, syntax highlighting and job control.
+> Suggestions, completions and the segment prompt are not there yet. See
 > [What works today](#what-works-today).
 
 ## Install
@@ -26,6 +26,14 @@ cargo build --release
 install -Dm755 target/release/flesh ~/.local/bin/flesh
 ```
 
+flesh does not depend on glibc. On musl systems the same commands work,
+or build a fully static binary from any Linux system:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
 Try it without changing anything on your system:
 
 ```sh
@@ -33,8 +41,7 @@ flesh
 ```
 
 To make it your login shell, add it to `/etc/shells` and run
-`chsh -s ~/.local/bin/flesh`. Wait until the line editor lands before doing
-this; for now flesh relies on your terminal's basic line editing.
+`chsh -s ~/.local/bin/flesh`.
 
 ## Usage
 
@@ -71,6 +78,72 @@ Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
 
+### Editing the command line
+
+flesh has its own line editor with the usual readline keys:
+
+| Keys | What they do |
+|---|---|
+| `Ctrl+A` / `Home`, `Ctrl+E` / `End` | start / end of the line |
+| `Ctrl+B` `Ctrl+F` / arrows | one character left / right |
+| `Alt+B` `Alt+F` / `Ctrl+Left` `Ctrl+Right` | one word left / right |
+| `Backspace`, `Delete`, `Ctrl+D` | delete a character (`Ctrl+D` on an empty line exits) |
+| `Ctrl+W`, `Alt+Backspace`, `Alt+D` | delete a word |
+| `Ctrl+K`, `Ctrl+U` | delete to the end / start of the line |
+| `Ctrl+Y` | paste what was last deleted |
+| `Ctrl+T` | swap two characters |
+| `Up` `Down` / `Ctrl+P` `Ctrl+N` | previous / next command from history |
+| `Ctrl+L` | clear the screen |
+| `Ctrl+C` | drop the line |
+| `Alt+Enter` | new line without running |
+
+Commands can span several lines: if you press Enter on something
+unfinished (an open quote, `if` without `fi`, a here-document), flesh
+starts a new line instead of running it, and the whole command stays
+editable. Pasted text is inserted as is, even if it contains newlines;
+it only runs when you press Enter.
+
+History is kept for the current session only for now.
+
+### Highlighting
+
+Turn on syntax highlighting with:
+
+```sh
+set -o highlight
+```
+
+Commands that exist are green, unknown ones red; keywords, strings,
+variables, comments and existing paths have their own styles. Change any
+of them with `color`:
+
+```sh
+color                       # show all styles
+color command brightgreen,bold
+color string '#e5c07b'
+color path underline
+color -r string             # back to the default
+```
+
+Roles: `command`, `error`, `keyword`, `operator`, `redirect`, `string`,
+`variable`, `substitution`, `comment`, `path`, `argument`, `assignment`.
+Styles: the eight colours and their `bright` variants, `#rrggbb`, a
+number from 0 to 255, `bg=colour`, `bold`, `dim`, `italic`, `underline`,
+`reverse`, `none`; combine them with commas.
+
+### Prompt
+
+`PS1` understands the familiar escapes: `\u` user, `\h` host, `\w`
+current directory (with `~`), `\W` its last part, `\$` (`#` for root),
+`\t` / `\A` time, `\j` number of jobs, `\n` new line, `\e` escape for
+colours. Variables work too:
+
+```sh
+PS1='\e[32m\u@\h\e[0m \w \$ '
+```
+
+In strict POSIX mode (`sh`, `--posix`) only variables are expanded.
+
 ### Jobs
 
 In an interactive shell:
@@ -95,8 +168,10 @@ output.
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- the line editor, syntax highlighting, suggestions and completions
-- the configurable prompt and `~/.fleshrc`
+- suggestions, completions (Tab), history search (`Ctrl+R`) and history
+  saved between sessions
+- vi editing mode
+- the segment prompt (`prompt left ...`) and `~/.fleshrc`
 - bash features such as `[[ ]]`, arrays and `local`. They will come as
   opt-in options (`set -o bash` turns them all on)
 - character sets other than UTF-8 and plain ASCII
@@ -107,7 +182,6 @@ Not yet. flesh will read a single `~/.fleshrc` written in the shell language
 itself, so you can use conditions and functions in your settings:
 
 ```sh
-set -o highlight
 set -o suggest
 
 prompt left  cwd git status
@@ -118,7 +192,9 @@ if [ -n "$SSH_CONNECTION" ]; then
 fi
 ```
 
-This is a preview of the plan; none of these commands exist yet.
+This is a preview of the plan; `set -o suggest` and `prompt` do not exist
+yet. Until `~/.fleshrc` is read automatically, put `set -o highlight` and
+your `color` settings in a file and load it with `. file`.
 
 ## Reporting problems
 

@@ -13,6 +13,8 @@ libc = "0.2"
 flesh-syntax = { path = "crates/flesh-syntax" }
 flesh-exec = { path = "crates/flesh-exec" }
 flesh-builtins = { path = "crates/flesh-builtins" }
+flesh-term = { path = "crates/flesh-term" }
+flesh-line = { path = "crates/flesh-line" }
 
 [profile.release]
 lto = "thin"

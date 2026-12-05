@@ -35,6 +35,8 @@ pub struct Options {
     pub noclobber: bool,
     /// Job control: each job gets its own process group and the terminal.
     pub monitor: bool,
+    /// Colour the command line while typing (interactive only).
+    pub highlight: bool,
     pub interactive: bool,
     /// Started as `sh` or with `--posix`: no flesh extensions.
     pub posix: bool,
@@ -51,6 +53,7 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("xtrace", Some('x')),
     ("noclobber", Some('C')),
     ("monitor", Some('m')),
+    ("highlight", None),
 ];
 
 impl Options {
@@ -65,6 +68,7 @@ impl Options {
             "xtrace" => self.xtrace,
             "noclobber" => self.noclobber,
             "monitor" => self.monitor,
+            "highlight" => self.highlight,
             _ => return None,
         })
     }
@@ -80,6 +84,7 @@ impl Options {
             "xtrace" => &mut self.xtrace,
             "noclobber" => &mut self.noclobber,
             "monitor" => &mut self.monitor,
+            "highlight" => &mut self.highlight,
             _ => return false,
         };
         *slot = on;
@@ -147,6 +152,8 @@ pub struct Shell {
     /// it belongs to: if a script resets OPTIND, the position resets too.
     pub getopts_pos: usize,
     pub getopts_optind: String,
+    /// Styles set with `color`, by role name.
+    pub colors: HashMap<String, String>,
     pub(crate) functions: HashMap<String, Rc<FunctionDef>>,
     builtins: HashMap<String, Builtin>,
     pub loop_depth: u32,
@@ -185,6 +192,7 @@ impl Shell {
             aliases: Rc::new(HashMap::new()),
             getopts_pos: 0,
             getopts_optind: String::new(),
+            colors: HashMap::new(),
             functions: HashMap::new(),
             builtins: HashMap::new(),
             loop_depth: 0,

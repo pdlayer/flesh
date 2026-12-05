@@ -6,7 +6,7 @@
 pub mod ast;
 mod parser;
 
-pub use parser::{ParseError, Parser};
+pub use parser::{ParseError, Parser, TokenKind};
 
 /// Returns true for names that may be used as shell variables.
 pub fn is_name(s: &str) -> bool {

@@ -10,3 +10,4 @@ repository.workspace = true
 libc.workspace = true
 flesh-syntax.workspace = true
 flesh-exec.workspace = true
+flesh-line.workspace = true

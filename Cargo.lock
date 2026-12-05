@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "flesh-builtins",
  "flesh-exec",
+ "flesh-line",
  "flesh-syntax",
  "libc",
 ]
@@ -17,6 +18,7 @@ name = "flesh-builtins"
 version = "0.1.0"
 dependencies = [
  "flesh-exec",
+ "flesh-line",
  "flesh-syntax",
  "libc",
 ]
@@ -30,8 +32,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "flesh-line"
+version = "0.1.0"
+dependencies = [
+ "flesh-syntax",
+ "flesh-term",
+ "libc",
+]
+
+[[package]]
 name = "flesh-syntax"
 version = "0.1.0"
+
+[[package]]
+name = "flesh-term"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "libc"

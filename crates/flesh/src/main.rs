@@ -1,5 +1,12 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use flesh_exec::{sys, Flow, Options, Shell};
+use flesh_line::{Editor, ReadResult, Request, Theme};
 use flesh_syntax::Parser;
+
+mod prompt;
 
 const HELP: &str = "\
 usage: flesh [options] [script [args...]]
@@ -105,13 +112,6 @@ fn read_line(fd: i32) -> Result<Option<String>, ()> {
     Ok(Some(String::from_utf8_lossy(&line).into_owned()))
 }
 
-fn prompt(sh: &mut Shell, var: &str) {
-    let raw = sh.get_var(var).unwrap_or_default();
-    // PS1 goes through parameter expansion, so `PS1='$PWD $ '` works.
-    let text = sh.expand_prompt(&raw);
-    let _ = sys::write_all(2, text.as_bytes());
-}
-
 /// Leaving the shell would leave stopped jobs behind, frozen forever.
 /// Warn once; a second `exit` or Ctrl+D in a row really exits.
 fn warn_stopped(sh: &mut Shell, warned: &mut bool) -> bool {
@@ -129,7 +129,8 @@ fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
     loop {
         if interactive {
             sh.notify_jobs();
-            prompt(sh, if buf.is_empty() { "PS1" } else { "PS2" });
+            let text = prompt::render(sh, if buf.is_empty() { "PS1" } else { "PS2" });
+            let _ = sys::write_all(2, text.as_bytes());
         }
         let line = match read_line(fd) {
             Ok(l) => l,
@@ -165,7 +166,7 @@ fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
         }
         buf.push_str(&line);
         let mut p = Parser::new(&buf);
-        p.set_aliases(std::rc::Rc::clone(&sh.aliases));
+        p.set_aliases(Rc::clone(&sh.aliases));
         let mut progs = Vec::new();
         let mut incomplete = false;
         loop {
@@ -210,6 +211,113 @@ fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
                 Flow::Normal => {}
                 // break/continue/return with nothing to act on: forget it.
                 _ => sh.flow = Flow::Normal,
+            }
+        }
+    }
+}
+
+/// Whether a command name can be run, for highlighting.
+fn is_known_command(sh: &Shell, name: &str) -> bool {
+    sh.aliases.contains_key(name)
+        || sh.builtin(name).is_some()
+        || sh.has_function(name)
+        || if name.contains('/') { sys::is_executable(name) } else { sh.find_in_path(name).is_some() }
+}
+
+/// Parses and runs one finished command line from the editor.
+fn run_line(sh: &mut Shell, line: &str, warned: &mut bool) -> bool {
+    let src = format!("{}\n", line);
+    let mut p = Parser::new(&src);
+    p.set_aliases(Rc::clone(&sh.aliases));
+    let mut progs = Vec::new();
+    loop {
+        match p.next_command() {
+            Ok(Some(prog)) => progs.push(prog),
+            Ok(None) => break,
+            Err(e) => {
+                sh.error(&format!("syntax error: {}", e.message));
+                sh.status = 2;
+                return true;
+            }
+        }
+    }
+    sh.current_line = line.trim_end().to_string();
+    if !sh.current_line.trim_start().starts_with("exit") {
+        *warned = false;
+    }
+    for prog in progs {
+        sh.run_program(&prog);
+        let flow = sh.flow;
+        match flow {
+            Flow::Exit if warn_stopped(sh, warned) => sh.flow = Flow::Normal,
+            Flow::Exit => return false,
+            Flow::Normal => {}
+            _ => sh.flow = Flow::Normal,
+        }
+    }
+    true
+}
+
+/// The interactive loop on a terminal, with the line editor.
+fn run_editor(sh: &mut Shell) {
+    let mut editor = Editor::new(0, 2);
+    let mut warned = false;
+    loop {
+        sh.notify_jobs();
+        sh.run_pending_traps();
+        if sh.flow == Flow::Exit {
+            return;
+        }
+        let ps1 = prompt::render(sh, "PS1");
+        let ps2 = prompt::render(sh, "PS2");
+        let theme = Theme::new(&sh.colors);
+        let result = {
+            let shr: &Shell = sh;
+            // PATH lookups are cached for the duration of one line, since
+            // highlighting runs on every keystroke.
+            let cache: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+            let known = |name: &str| -> bool {
+                if let Some(&k) = cache.borrow().get(name) {
+                    return k;
+                }
+                let k = is_known_command(shr, name);
+                cache.borrow_mut().insert(name.to_string(), k);
+                k
+            };
+            let highlight = |text: &str| flesh_line::highlight(text, &known);
+            let complete = |text: &str| {
+                let src = format!("{}\n", text);
+                let mut p = Parser::new(&src);
+                p.set_aliases(Rc::clone(&shr.aliases));
+                !matches!(p.parse_all(), Err(e) if e.incomplete)
+            };
+            let req = Request {
+                prompt: &ps1,
+                continuation: &ps2,
+                is_complete: &complete,
+                highlight: if shr.opts.highlight { Some(&highlight) } else { None },
+                theme: &theme,
+            };
+            editor.read(&req)
+        };
+        match result {
+            Ok(ReadResult::Line(line)) => {
+                editor.add_history(&line);
+                if !run_line(sh, &line, &mut warned) {
+                    return;
+                }
+            }
+            Ok(ReadResult::Interrupted) => sh.status = 130,
+            Ok(ReadResult::Eof) => {
+                if warn_stopped(sh, &mut warned) {
+                    continue;
+                }
+                return;
+            }
+            Err(_) => {
+                // The terminal refused raw mode: fall back to plain lines.
+                run_stream(sh, 0, true);
+                return;
             }
         }
     }
@@ -263,8 +371,13 @@ fn main() {
             sys::ignore_signal(libc::SIGQUIT);
             sys::ignore_signal(libc::SIGTERM);
             sh.init_job_control();
+            sys::catch_signal(libc::SIGWINCH);
         }
-        run_stream(&mut sh, 0, interactive);
+        if interactive && sys::isatty(0) && sys::isatty(2) {
+            run_editor(&mut sh);
+        } else {
+            run_stream(&mut sh, 0, interactive);
+        }
     }
     sh.run_exit_trap();
     std::process::exit(sh.final_status());
