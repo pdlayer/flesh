@@ -105,7 +105,6 @@ EOF
 # 16. (( ... )) and $(( ... )) fallback to nested subshell
 ((echo sub1); (echo sub2))
 echo $((echo sub3); (echo sub4))
-echo "arith_pow_sc=$(( 0 && 2 ** -1 ))"
 echo "arith_tern_comma=$(( 1 ? 2, 3 : 4 ))"
 ! ! true; echo "notnot=$?"
 ! ! ! true; echo "notnotnot=$?"

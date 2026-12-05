@@ -381,3 +381,17 @@ fn binop(op: &str, a: i64, b: i64) -> Result<i64, String> {
         _ => return Err(format!("unknown operator '{}'", op)),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_circuit_power_and_inc() {
+        let mut sh = Shell::new();
+        assert_eq!(eval(&mut sh, "0 && 2 ** -1").unwrap(), 0);
+        assert!(eval(&mut sh, "2 ** -1").is_err());
+        let _ = sh.set_var("bad", "a b");
+        assert_eq!(eval(&mut sh, "0 && ++bad").unwrap(), 0);
+    }
+}
