@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "flesh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flesh-builtins",
  "flesh-exec",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "flesh-builtins"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flesh-exec",
  "flesh-line",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "flesh-exec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flesh-history",
  "flesh-syntax",
@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "flesh-history"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "flesh-line"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flesh-syntax",
  "flesh-term",
@@ -52,11 +52,11 @@ dependencies = [
 
 [[package]]
 name = "flesh-syntax"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "flesh-term"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]
