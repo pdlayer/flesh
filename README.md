@@ -78,8 +78,8 @@ The POSIX shell language:
 
 Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
 `color` `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts`
-`fc` `history` `jobs` `kill` `prompt` `complete` `compgen` `shopt`, and with bash
-features on `local` `declare` `typeset` `source`
+`fc` `history` `jobs` `kill` `prompt` `complete` `compgen` `compopt` `shopt`, and with bash
+features on `local` `declare` `typeset` `source` `mapfile` `readarray`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
 
@@ -382,12 +382,37 @@ the like) are accepted and remembered so bash startup files and
 completion scripts run, but they change nothing. `shopt -o` works on
 `set -o` options.
 
+### Other bash compatibility
+
+These work in every mode, since they cannot change what a valid POSIX
+script does:
+
+- `case` arms may end in `;&` (also run the next arm) or `;;&` (go on
+  testing the following patterns)
+- `[[ == ]]` understands extended patterns such as `@(a|b)` even without
+  `shopt -s extglob`, as in bash
+- `local x=$v`, `declare`, `export` and `readonly` do not split or glob
+  the assigned value
+- `printf -v name`, `read -a -d -n -p`, `mapfile`/`readarray`,
+  `type -t -p -P -a -f`, `declare -F`, `eval -- text`
+- `.` sets `BASH_SOURCE` to the file being read (with arrays on)
+
 Arithmetic understands `++`, `--`, `**`, `,`, `base#number` and array
 elements in every mode, since none of them changes a valid POSIX
 expression.
 
 With `arrays` on, completion functions written for bash work as in bash:
-they get `COMP_WORDS` and `COMP_CWORD` and answer in `COMPREPLY`.
+they get `COMP_WORDS` and `COMP_CWORD` and answer in `COMPREPLY`, can
+change their options with `compopt -o nospace` and the like, and a
+`complete -D` function may load a completion on demand and return 124,
+after which the new completion is used (this is how bash-completion loads
+its per-command scripts).
+
+When bash features are on (`set -o bash` in `~/.fleshrc`), an interactive
+flesh loads the bash-completion collection if it is installed
+(`/usr/share/bash-completion/bash_completion` and the usual other places,
+or the file named by `$BASH_COMPLETION_PATH`). Put `set +o bashcomp` in
+`~/.fleshrc` to skip it.
 
 Known differences from bash: arrays are not exported to programs (bash
 does not either), `declare -i`, `-l`, `-u` are accepted but have no
@@ -399,10 +424,8 @@ do, which in rare cases differs from bash's longest match.
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- loading the bash-completion collection automatically (with
-  `set -o bash` its scripts can be sourced by hand, but some of them
-  still rely on `compopt`, which flesh does not have yet)
-- loading bash-completion's per-command scripts automatically
+- `$'...'` quoting, which many bash-completion scripts use: until it
+  is there, some of their completions come back empty
 - character sets other than UTF-8 and plain ASCII
 
 ## Configuration

@@ -68,6 +68,9 @@ pub fn register(sh: &mut Shell) {
         ("compgen", complete::compgen),
         ("shopt", opts::shopt),
         ("fc", history::fc),
+        ("compopt", complete::compopt),
+        ("mapfile", io::mapfile),
+        ("readarray", io::mapfile),
     ];
     for (name, f) in special {
         sh.register_builtin(name, *f, true);
@@ -80,4 +83,8 @@ pub fn register(sh: &mut Shell) {
 pub(crate) fn usage(sh: &Shell, name: &str, msg: &str) -> i32 {
     sh.error(&format!("{}: {}", name, msg));
     2
+}
+
+pub(crate) fn sys_is_executable(p: &str) -> bool {
+    flesh_exec::sys::is_executable(p)
 }

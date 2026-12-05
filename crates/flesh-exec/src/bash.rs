@@ -26,7 +26,7 @@ impl Shell {
                 match op.as_str() {
                     "==" | "=" | "!=" => {
                         let pat = self.expand_pattern(r)?;
-                        pattern::matches_with(&pat, &a, self.opts.match_opts(true)) == (op != "!=")
+                        pattern::matches_with(&pat, &a, crate::pattern::MatchOpts { extglob: true, ..self.opts.match_opts(true) }) == (op != "!=")
                     }
                     "=~" => {
                         let re = self.expand_regex(r)?;

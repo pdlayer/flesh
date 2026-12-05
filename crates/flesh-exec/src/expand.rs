@@ -441,6 +441,14 @@ impl Shell {
     /// this way while the editor holds the shell; `timeout` seconds stop a
     /// helper that hangs from freezing the command line.
     pub fn capture_detached(&self, src: &str, timeout: u32) -> String {
+        self.run_detached(timeout, |child| {
+            child.run_source(src);
+        })
+    }
+
+    /// Like capture_detached, with `f` doing the work in the child: what it
+    /// writes to standard output is returned.
+    pub fn run_detached(&self, timeout: u32, f: impl FnOnce(&mut Shell)) -> String {
         let Ok((r, w)) = sys::pipe() else { return String::new() };
         match sys::fork() {
             Ok(0) => {
@@ -455,7 +463,7 @@ impl Shell {
                 }
                 let _ = sys::dup2(w, 1);
                 sys::close(w);
-                child.run_source(src);
+                f(&mut child);
                 child.exit_child();
             }
             Ok(pid) => {

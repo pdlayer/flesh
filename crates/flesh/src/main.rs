@@ -411,6 +411,7 @@ fn run_editor(sh: &mut Shell) {
         if sh.flow == Flow::Exit {
             return;
         }
+        load_pending_completions(sh);
         let segmented = !sh.opts.posix && !(sh.prompt.left.is_empty() && sh.prompt.right.is_empty());
         if segmented && wake_w >= 0 {
             prepare_segments(sh, &mut seg_cache, wake_w);
@@ -584,4 +585,27 @@ mod tests {
         let out = super::pretty_syntax_error("echo a\nfoo; fi bar\n", 12, "unexpected 'fi'", false);
         assert_eq!(out, "flesh: syntax error: unexpected 'fi'\n  |\n2 | foo; fi bar\n  |      ^^\n");
     }
+}
+
+/// Completions a Tab loaded on demand in a detached helper (a `complete -D`
+/// function returning 124) are loaded here, in the shell itself, so the
+/// next Tab finds them ready.
+fn load_pending_completions(sh: &mut Shell) {
+    let names: Vec<String> = sh.pending_comp_loads.borrow_mut().drain(..).collect();
+    if names.is_empty() {
+        return;
+    }
+    let Some(loader) = sh.completions.get("_default").and_then(|s| s.function.clone()) else { return };
+    let status = sh.status;
+    for name in names {
+        if sh.completions.contains_key(&name) {
+            continue;
+        }
+        let q = format!("'{}'", name.replace('\'', "'\\''"));
+        sh.run_source(&format!("{{ {} {} '' {}; }} </dev/null >/dev/null 2>&1", loader, q, q));
+        if sh.flow != Flow::Normal && sh.flow != Flow::Exit {
+            sh.flow = Flow::Normal;
+        }
+    }
+    sh.status = status;
 }

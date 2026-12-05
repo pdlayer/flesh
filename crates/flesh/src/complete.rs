@@ -344,12 +344,12 @@ pub fn complete(sh: &Shell, text: &str, cursor: usize) -> Option<Completion> {
 
     let name = cmd.value.rsplit('/').next().unwrap_or(&cmd.value).to_string();
     let spec = sh.completions.get(&name).or_else(|| sh.completions.get("_default")).cloned();
-    if let Some(spec) = spec {
+    if let Some(mut spec) = spec {
         let prev = args.last().map(|w| w.value.clone()).unwrap_or_else(|| cmd.value.clone());
         let mut all_words: Vec<String> = std::iter::once(cmd.value.clone()).chain(args.iter().map(|w| w.value.clone())).collect();
         all_words.push(word.clone());
         let ctx = Context { line: text, point: cursor, cword: args.len() + 1, command: &name, word: &word, prev: &prev, words: &all_words };
-        let found = gen::generate(sh, &spec, &word, Some(&ctx));
+        let found = gen::generate(sh, &mut spec, &word, Some(&ctx));
         let filenames = spec.options.iter().any(|o| o == "filenames") || spec.actions.iter().any(|a| a == "file" || a == "directory");
         let nospace = spec.options.iter().any(|o| o == "nospace");
         let lead = if line.quote.is_some() { closing(line.quote) } else { String::new() };

@@ -49,6 +49,9 @@ pub struct Options {
     pub suggest: bool,
     /// vi key bindings in the line editor (otherwise emacs ones).
     pub vi: bool,
+    /// Load the bash-completion collection at startup when bash features
+    /// are on (interactive shells only).
+    pub bashcomp: bool,
     // bash extensions, each switched on by its own option or all by `bash`.
     pub dbracket: bool,
     pub arrays: bool,
@@ -92,6 +95,7 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("suggest", None),
     ("vi", None),
     ("emacs", None),
+    ("bashcomp", None),
     ("bash", None),
     ("dbracket", None),
     ("arrays", None),
@@ -211,6 +215,7 @@ impl Options {
             "suggest" => self.suggest,
             "vi" => self.vi,
             "emacs" => !self.vi,
+            "bashcomp" => self.bashcomp,
             "bash" => BASH_FEATURES.iter().all(|f| self.get(f) == Some(true)),
             "dbracket" => self.dbracket,
             "arrays" => self.arrays,
@@ -261,6 +266,7 @@ impl Options {
             "highlight" => &mut self.highlight,
             "suggest" => &mut self.suggest,
             "vi" => &mut self.vi,
+            "bashcomp" => &mut self.bashcomp,
             _ => return false,
         };
         *slot = on;
@@ -424,6 +430,13 @@ pub struct Shell {
     /// Nesting of run_source (scripts, `.`, eval, traps): only the
     /// outermost one turns Flow::Discard back into Normal.
     run_depth: u32,
+    /// Inside a completion function: the `compopt` changes it made to the
+    /// completion being generated, as (on, option name).
+    pub comp_opts: Option<Vec<(bool, String)>>,
+    /// Commands whose completion a helper loaded on demand (status 124)
+    /// in its detached child; the interactive loop loads them for real
+    /// before the next prompt, so later Tabs need not load them again.
+    pub pending_comp_loads: std::cell::RefCell<Vec<String>>,
 }
 
 impl Default for Shell {
@@ -472,6 +485,8 @@ impl Shell {
             shell_pid: sys::getpid(),
             glob_failed: false,
             run_depth: 0,
+            comp_opts: None,
+            pending_comp_loads: std::cell::RefCell::new(Vec::new()),
         }
     }
 

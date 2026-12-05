@@ -42,6 +42,7 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
     let cmd = args[0].as_str();
     let (mut indexed, mut assoc, mut readonly, mut export, mut global, mut print, mut funcs) =
         (false, false, false, false, false, false, false);
+    let mut func_names_only = false;
     let mut names = Vec::new();
     let mut options_done = false;
     for a in &args[1..] {
@@ -58,7 +59,11 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                     'x' => export = true,
                     'g' => global = true,
                     'p' => print = true,
-                    'f' | 'F' => funcs = true,
+                    'f' => funcs = true,
+                    'F' => {
+                        funcs = true;
+                        func_names_only = true;
+                    }
                     // -i, -l, -u, -n, -t are accepted and ignored for now.
                     'i' | 'l' | 'u' | 'n' | 't' => {}
                     other => return usage(sh, cmd, &format!("-{}: invalid option", other)),
@@ -73,14 +78,27 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
         return usage(sh, cmd, "-A needs `set -o assoc` (or `set -o bash`)");
     }
     if funcs {
+        // -F prints names only, as bash does; -f should print the
+        // definitions, which flesh cannot reproduce yet, so it names them.
         let mut out = String::new();
-        for f in sh.function_names() {
+        let mut st = 0;
+        let defined = sh.function_names();
+        for n in &names {
+            if !defined.contains(n) {
+                st = 1;
+            }
+        }
+        for f in defined {
             if names.is_empty() || names.contains(&f) {
-                out.push_str(&format!("declare -f {}\n", f));
+                if func_names_only {
+                    out.push_str(&format!("{}\n", f));
+                } else {
+                    out.push_str(&format!("declare -f {}\n", f));
+                }
             }
         }
         sh.out(&out);
-        return 0;
+        return st;
     }
     if print || (names.is_empty() && !force_local) {
         let list: Vec<String> = if names.is_empty() { sh.vars_sorted().into_iter().map(|(k, _)| k.clone()).collect() } else { names.clone() };

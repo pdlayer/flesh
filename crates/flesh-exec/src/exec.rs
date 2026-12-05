@@ -357,18 +357,41 @@ impl Shell {
                     Ok(s) => s,
                     Err(e) => return self.expansion_failed(e),
                 };
-                for arm in arms {
-                    for pat in &arm.patterns {
-                        let p = match self.expand_pattern(pat) {
-                            Ok(p) => p,
-                            Err(e) => return self.expansion_failed(e),
-                        };
-                        if pattern::matches_with(&p, &subject, self.opts.match_opts(true)) {
-                            return self.run_program(&arm.body);
+                let mut st = 0;
+                let mut i = 0;
+                // `;&` runs the next body without testing its patterns.
+                let mut fall = false;
+                while i < arms.len() {
+                    let arm = &arms[i];
+                    let mut hit = fall;
+                    if !hit {
+                        for pat in &arm.patterns {
+                            let p = match self.expand_pattern(pat) {
+                                Ok(p) => p,
+                                Err(e) => return self.expansion_failed(e),
+                            };
+                            if pattern::matches_with(&p, &subject, self.opts.match_opts(true)) {
+                                hit = true;
+                                break;
+                            }
                         }
                     }
+                    fall = false;
+                    if hit {
+                        st = self.run_program(&arm.body);
+                        if self.flow != Flow::Normal {
+                            return st;
+                        }
+                        match arm.end {
+                            CaseEnd::Break => return st,
+                            CaseEnd::FallThrough => fall = true,
+                            CaseEnd::TestNext => {}
+                        }
+                    }
+                    i += 1;
                 }
-                0
+                self.status = st;
+                st
             }
         }
     }

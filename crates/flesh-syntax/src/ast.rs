@@ -140,6 +140,19 @@ pub enum LoopKind {
 pub struct CaseArm {
     pub patterns: Vec<Word>,
     pub body: Program,
+    pub end: CaseEnd,
+}
+
+/// How a `case` arm ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaseEnd {
+    /// `;;` (or the last arm before `esac`): stop.
+    #[default]
+    Break,
+    /// `;&` (bash): run the next arm's body too, without testing it.
+    FallThrough,
+    /// `;;&` (bash): go on testing the following patterns.
+    TestNext,
 }
 
 #[derive(Debug, Clone)]

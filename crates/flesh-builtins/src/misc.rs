@@ -44,19 +44,79 @@ fn describe(name: &str, k: &Kind) -> String {
     }
 }
 
+/// `type [-afptP] name...`. The options are bash's: -t prints one word
+/// (alias, keyword, function, builtin, file), -p the path when the name is
+/// a file, -P the path from PATH even for builtins and functions, -f skips
+/// functions, -a also lists the file behind a builtin or function.
 pub fn type_(sh: &mut Shell, args: &[String]) -> i32 {
-    let mut st = 0;
-    for name in &args[1..] {
-        match classify(sh, name, false) {
-            Some(k) => {
-                sh.out(&format!("{}\n", describe(name, &k)));
+    let (mut word, mut path, mut force_path, mut all, mut no_func) = (false, false, false, false, false);
+    let mut i = 1;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a.len() == 1 {
+            break;
+        }
+        for c in a[1..].chars() {
+            match c {
+                't' => word = true,
+                'p' => path = true,
+                'P' => force_path = true,
+                'a' => all = true,
+                'f' => no_func = true,
+                _ => {
+                    sh.error(&format!("type: -{}: invalid option\ntype: usage: type [-afptP] name [name ...]", c));
+                    return 2;
+                }
             }
-            None => {
+        }
+        i += 1;
+    }
+    let in_path = |sh: &Shell, name: &str| {
+        sh.find_in_path(name).filter(|p| crate::sys_is_executable(p) && (!name.contains('/') || std::path::Path::new(p).is_file()))
+    };
+    let mut st = 0;
+    let mut out = String::new();
+    for name in &args[i..] {
+        if force_path {
+            match in_path(sh, name) {
+                Some(p) => out.push_str(&format!("{}\n", p)),
+                None => st = 1,
+            }
+            continue;
+        }
+        let Some(k) = classify(sh, name, no_func) else {
+            if !word && !path {
                 sh.error(&format!("type: {}: not found", name));
-                st = 1;
+            }
+            st = 1;
+            continue;
+        };
+        if word {
+            let w = match k {
+                Kind::Alias(_) => "alias",
+                Kind::Keyword => "keyword",
+                Kind::Function => "function",
+                Kind::Special | Kind::Builtin => "builtin",
+                Kind::File(_) => "file",
+            };
+            out.push_str(&format!("{}\n", w));
+        } else if path {
+            if let Kind::File(p) = &k {
+                out.push_str(&format!("{}\n", p));
+            }
+        } else {
+            out.push_str(&format!("{}\n", describe(name, &k)));
+            if all && !matches!(k, Kind::File(_)) {
+                if let Some(p) = in_path(sh, name) {
+                    out.push_str(&format!("{}\n", describe(name, &Kind::File(p))));
+                }
             }
         }
     }
+    sh.out(&out);
     st
 }
 

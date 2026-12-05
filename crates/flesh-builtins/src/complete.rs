@@ -165,35 +165,97 @@ pub fn action_words(sh: &Shell, action: &str, word: &str) -> Vec<String> {
     all.into_iter().filter(|c| c.starts_with(word)).collect()
 }
 
-/// Runs a `-F` function or `-C` command and takes its output lines as
-/// candidates. bash collects COMPREPLY instead; flesh has no arrays yet, so
-/// a function prints its candidates, e.g. with `compgen -W ... -- "$2"`.
-fn run_helper(sh: &Shell, helper: &str, ctx: &Context) -> Vec<String> {
-    // With arrays on, bash-style functions work too: they get COMP_WORDS
-    // and their COMPREPLY is printed after they return.
-    let (words, reply) = if sh.opts.arrays {
-        let w: Vec<String> = ctx.words.iter().map(|w| shell_quote(w)).collect();
-        (format!("COMP_WORDS=({}); COMPREPLY=(); ", w.join(" ")), "; printf '%s\n' \"${COMPREPLY[@]}\"".to_string())
-    } else {
-        (String::new(), String::new())
-    };
-    let src = format!(
-        "{}COMP_LINE={}; COMP_POINT={}; COMP_CWORD={}; COMP_KEY=9; COMP_TYPE=9; {} {} {} {}{}",
-        words,
-        shell_quote(ctx.line),
-        ctx.point,
-        ctx.cword,
-        helper,
-        shell_quote(ctx.command),
-        shell_quote(ctx.word),
-        shell_quote(ctx.prev),
-        reply
-    );
-    sh.capture_detached(&src, 3).lines().map(str::to_string).filter(|l| !l.is_empty()).collect()
+/// What a `-F` function or `-C` command produced.
+#[derive(Default)]
+struct HelperOut {
+    words: Vec<String>,
+    /// `compopt` changes made by the function: (on, option).
+    opts: Vec<(bool, String)>,
+    /// The function returned 124 after defining a completion for the
+    /// command, and that completion was used instead.
+    loaded: bool,
 }
 
-/// All candidates a specification produces for `word`.
-pub fn generate(sh: &Shell, spec: &CompSpec, word: &str, ctx: Option<&Context>) -> Vec<String> {
+/// Runs a `-F` function or `-C` command in a detached child and takes its
+/// output lines as candidates; with arrays on, COMPREPLY is collected as
+/// in bash. A function returning 124 has loaded a completion for the
+/// command (bash-completion's `complete -D` loader does this): the new
+/// function is called right away. The child reports `compopt` changes and
+/// such loads after the candidates, on lines starting with RS (\x1e).
+fn run_helper(sh: &Shell, helper: &str, ctx: &Context, is_function: bool) -> HelperOut {
+    let arrays = sh.opts.arrays;
+    let mut setup = String::new();
+    if arrays {
+        let w: Vec<String> = ctx.words.iter().map(|w| shell_quote(w)).collect();
+        setup.push_str(&format!("COMP_WORDS=({}); COMPREPLY=(); ", w.join(" ")));
+    }
+    setup.push_str(&format!(
+        "COMP_LINE={}; COMP_POINT={}; COMP_CWORD={}; COMP_KEY=9; COMP_TYPE=9",
+        shell_quote(ctx.line),
+        ctx.point,
+        ctx.cword
+    ));
+    let args = format!("{} {} {}", shell_quote(ctx.command), shell_quote(ctx.word), shell_quote(ctx.prev));
+    let command = ctx.command.to_string();
+    let call = format!("{} {}", helper, args);
+    let text = sh.run_detached(3, |c| {
+        c.run_source(&setup);
+        c.comp_opts = Some(Vec::new());
+        c.run_source(&call);
+        let mut loaded = false;
+        if is_function && c.status == 124 {
+            let next = c.completions.get(&command).and_then(|s| s.function.clone()).filter(|f| f != helper);
+            if let Some(f) = next {
+                loaded = true;
+                if arrays {
+                    c.run_source("COMPREPLY=()");
+                }
+                c.run_source(&format!("{} {}", f, args));
+            }
+        }
+        let mut out = String::new();
+        if arrays {
+            for v in c.array_values("COMPREPLY") {
+                out.push_str(&v);
+                out.push('\n');
+            }
+        }
+        for (on, name) in c.comp_opts.take().unwrap_or_default() {
+            out.push_str(&format!("\x1eopt {}{}\n", if on { '-' } else { '+' }, name));
+        }
+        if loaded {
+            out.push_str("\x1eloaded\n");
+        }
+        c.out(&out);
+    });
+    let mut res = HelperOut::default();
+    for line in text.lines() {
+        if let Some(ctl) = line.strip_prefix('\x1e') {
+            if let Some(o) = ctl.strip_prefix("opt ") {
+                res.opts.push((o.starts_with('-'), o[1..].to_string()));
+            } else if ctl == "loaded" {
+                res.loaded = true;
+            }
+        } else if !line.is_empty() {
+            res.words.push(line.to_string());
+        }
+    }
+    res
+}
+
+fn apply_opts(spec: &mut CompSpec, changes: &[(bool, String)]) {
+    for (on, name) in changes {
+        spec.options.retain(|o| o != name);
+        if *on {
+            spec.options.push(name.clone());
+        }
+    }
+}
+
+/// All candidates a specification produces for `word`. `compopt` calls
+/// made by a completion function change `spec.options`, so the caller
+/// sees options such as nospace or filenames the function turned on.
+pub fn generate(sh: &Shell, spec: &mut CompSpec, word: &str, ctx: Option<&Context>) -> Vec<String> {
     let mut out = Vec::new();
     for a in &spec.actions {
         out.extend(action_words(sh, a, word));
@@ -202,11 +264,16 @@ pub fn generate(sh: &Shell, spec: &CompSpec, word: &str, ctx: Option<&Context>) 
         out.extend(list.split_whitespace().filter(|w| w.starts_with(word)).map(str::to_string));
     }
     if let Some(ctx) = ctx {
-        if let Some(f) = &spec.function {
-            out.extend(run_helper(sh, f, ctx));
+        if let Some(f) = spec.function.clone() {
+            let r = run_helper(sh, &f, ctx, true);
+            out.extend(r.words);
+            apply_opts(spec, &r.opts);
+            if r.loaded && !ctx.command.is_empty() {
+                sh.pending_comp_loads.borrow_mut().push(ctx.command.to_string());
+            }
         }
-        if let Some(c) = &spec.command {
-            out.extend(run_helper(sh, c, ctx));
+        if let Some(c) = spec.command.clone() {
+            out.extend(run_helper(sh, &c, ctx, false).words);
         }
     }
     if let Some(filter) = &spec.filter {
@@ -397,7 +464,7 @@ pub fn compgen(sh: &mut Shell, args: &[String]) -> i32 {
     };
     let word = rest.first().cloned().unwrap_or_default();
     let ctx = Context { line: "", point: 0, cword: 0, command: "", word: &word, prev: "", words: &[] };
-    let found = generate(sh, &spec, &word, Some(&ctx));
+    let found = generate(sh, &mut spec, &word, Some(&ctx));
     if found.is_empty() {
         return 1;
     }
@@ -405,4 +472,79 @@ pub fn compgen(sh: &mut Shell, args: &[String]) -> i32 {
     out.push('\n');
     sh.out(&out);
     0
+}
+
+
+/// Options `compopt` and `complete -o` know.
+const COMP_OPTIONS: &[&str] =
+    &["bashdefault", "default", "dirnames", "filenames", "fullquote", "noquote", "nosort", "nospace", "plusdirs"];
+
+/// `compopt [-o option] [+o option] [-DEI] [name ...]`: changes the
+/// options of the completion being generated (inside a completion
+/// function, without names) or of the named specifications.
+pub fn compopt(sh: &mut Shell, args: &[String]) -> i32 {
+    let mut changes: Vec<(bool, String)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 1;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "-o" | "+o" => {
+                let Some(o) = args.get(i + 1) else {
+                    return usage(sh, "compopt", &format!("{}: option requires an argument", a));
+                };
+                if !COMP_OPTIONS.contains(&o.as_str()) {
+                    return usage(sh, "compopt", &format!("{}: invalid option name", o));
+                }
+                changes.push((a == "-o", o.clone()));
+                i += 2;
+                continue;
+            }
+            "-D" => names.push("_default".into()),
+            "-E" => names.push("_empty".into()),
+            "-I" => names.push("_initial".into()),
+            "--" => {
+                names.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            s if s.starts_with('-') && s.len() > 1 => {
+                return usage(sh, "compopt", &format!("{}: invalid option\ncompopt: usage: compopt [-o|+o option] [-DEI] [name ...]", s));
+            }
+            s => names.push(s.to_string()),
+        }
+        i += 1;
+    }
+    if names.is_empty() {
+        let Some(cur) = sh.comp_opts.as_mut() else {
+            sh.error("compopt: not currently executing completion function");
+            return 1;
+        };
+        cur.extend(changes);
+        return 0;
+    }
+    let mut st = 0;
+    let mut out = String::new();
+    for n in &names {
+        let Some(spec) = sh.completions.get_mut(n) else {
+            sh.error(&format!("compopt: {}: no completion specification", n));
+            st = 1;
+            continue;
+        };
+        if changes.is_empty() {
+            let flags: Vec<String> = COMP_OPTIONS
+                .iter()
+                .map(|o| format!("{}o {}", if spec.options.iter().any(|x| x == o) { '-' } else { '+' }, o))
+                .collect();
+            let shown = match n.as_str() {
+                "_default" => "-D".to_string(),
+                "_empty" => "-E".to_string(),
+                "_initial" => "-I".to_string(),
+                _ => n.clone(),
+            };
+            out.push_str(&format!("compopt {} {}\n", flags.join(" "), shown));
+        } else {
+            apply_opts(spec, &changes);
+        }
+    }
+    sh.out(&out);
+    st
 }

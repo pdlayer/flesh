@@ -77,13 +77,41 @@ pub fn echo(sh: &mut Shell, args: &[String]) -> i32 {
     }
 }
 
+/// `printf [-v name] format [arguments]`; with -v (bash) the output is
+/// assigned to the variable instead of printed.
 pub fn printf(sh: &mut Shell, args: &[String]) -> i32 {
+    if args.get(1).map(String::as_str) == Some("-v") {
+        let Some(name) = args.get(2).cloned() else {
+            return usage(sh, "printf", "-v: option requires an argument");
+        };
+        let mut rest = vec![args[0].clone()];
+        rest.extend(args[3..].iter().cloned());
+        let mut out = String::new();
+        let st = printf_into(sh, &rest, &mut out);
+        let r = if let Some((base, idx)) = name.strip_suffix(']').and_then(|n| n.split_once('[')) {
+            sh.set_array(base, vec![(Some(idx.to_string()), out)], true)
+        } else {
+            sh.set_var(&name, &out)
+        };
+        if let Err(e) = r {
+            sh.error(&format!("printf: {}", e.0));
+            return 1;
+        }
+        return st;
+    }
+    let mut out = String::new();
+    let st = printf_into(sh, args, &mut out);
+    sh.out(&out);
+    st
+}
+
+fn printf_into(sh: &mut Shell, args: &[String], result: &mut String) -> i32 {
     let Some(fmt) = args.get(1) else {
         return usage(sh, "printf", "usage: printf format [arguments]");
     };
     let fmt: Vec<char> = fmt.chars().collect();
     let mut rest = &args[2..];
-    let mut out = String::new();
+    let mut out = std::mem::take(result);
     let mut st = 0;
     loop {
         let consumed_before = rest.len();
@@ -102,7 +130,7 @@ pub fn printf(sh: &mut Shell, args: &[String]) -> i32 {
                 }
                 let esc: String = fmt[i..j].iter().collect();
                 if !unescape_into(&esc, &mut out, false) {
-                    sh.out(&out);
+                    *result = out;
                     return st;
                 }
                 i = j;
@@ -160,7 +188,7 @@ pub fn printf(sh: &mut Shell, args: &[String]) -> i32 {
                     let go_on = unescape_into(&arg_s, &mut tmp, true);
                     out.push_str(&pad(&spec, &tmp));
                     if !go_on {
-                        sh.out(&out);
+                        *result = out;
                         return st;
                     }
                 }
@@ -195,7 +223,7 @@ pub fn printf(sh: &mut Shell, args: &[String]) -> i32 {
             break;
         }
     }
-    sh.out(&out);
+    *result = out;
     st
 }
 
@@ -302,13 +330,55 @@ fn format_int(spec: &str, conv: char, v: i64) -> String {
 pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
     let mut raw = false;
     let mut names: Vec<String> = Vec::new();
-    for a in &args[1..] {
-        match a.as_str() {
-            "-r" if names.is_empty() => raw = true,
-            _ => names.push(a.clone()),
+    // bash options: -d delimiter, -a array, -p prompt, -n count; -s and
+    // -t are accepted (silent input and timeouts are not implemented).
+    let mut delim = b'\n';
+    let mut array: Option<String> = None;
+    let mut max: Option<usize> = None;
+    let mut i = 1;
+    while let Some(a) = args.get(i) {
+        if !names.is_empty() || !a.starts_with('-') || a.len() == 1 {
+            names.push(a.clone());
+            i += 1;
+            continue;
         }
+        if a == "--" {
+            names.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        let flags: Vec<char> = a[1..].chars().collect();
+        for (k, c) in flags.iter().enumerate() {
+            match c {
+                'r' => raw = true,
+                's' => {}
+                'd' | 'a' | 'p' | 'n' | 'N' | 't' | 'u' => {
+                    let rest: String = flags[k + 1..].iter().collect();
+                    let val = if !rest.is_empty() || (*c == 'd' && k + 1 < flags.len()) {
+                        rest
+                    } else {
+                        i += 1;
+                        match args.get(i) {
+                            Some(v) => v.clone(),
+                            None => return usage(sh, "read", &format!("-{}: option requires an argument", c)),
+                        }
+                    };
+                    match c {
+                        'd' => delim = val.bytes().next().unwrap_or(0),
+                        'a' => array = Some(val),
+                        'p' => {
+                            let _ = sys::write_all(2, val.as_bytes());
+                        }
+                        'n' | 'N' => max = val.parse().ok(),
+                        _ => {}
+                    }
+                    break;
+                }
+                _ => return usage(sh, "read", &format!("-{}: invalid option", c)),
+            }
+        }
+        i += 1;
     }
-    if names.is_empty() {
+    if names.is_empty() && array.is_none() {
         names.push("REPLY".into());
     }
     // One byte at a time: whatever follows the line belongs to the next
@@ -339,12 +409,16 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
             escape = true;
             continue;
         }
-        if b == b'\n' {
+        if b == delim {
             got_newline = true;
             break;
         }
         line.push(b);
         protected.push(false);
+        if max.is_some_and(|m| String::from_utf8_lossy(&line).chars().count() >= m) {
+            got_newline = true;
+            break;
+        }
     }
     let text = String::from_utf8_lossy(&line).into_owned();
     // Map protection flags from bytes to chars.
@@ -363,6 +437,32 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
     let mut i = 0;
     while i < chars.len() && is_ws(i) {
         i += 1;
+    }
+    if let Some(name) = array {
+        // -a: every field becomes an element.
+        let mut fields = Vec::new();
+        while i < chars.len() {
+            let start = i;
+            while i < chars.len() && !is_ifs(i) {
+                i += 1;
+            }
+            fields.push((None, chars[start..i].iter().collect::<String>()));
+            while i < chars.len() && is_ws(i) {
+                i += 1;
+            }
+            if i < chars.len() && is_ifs(i) {
+                i += 1;
+                while i < chars.len() && is_ws(i) {
+                    i += 1;
+                }
+            }
+        }
+        let _ = sh.unset_var(&name);
+        if let Err(e) = sh.set_array(&name, fields, false) {
+            sh.error(&format!("read: {}", e.0));
+            return 2;
+        }
+        return if got_newline { 0 } else { 1 };
     }
     for n in 0..names.len() {
         if n == names.len() - 1 {
@@ -401,5 +501,73 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
         0
     } else {
         1
+    }
+}
+
+
+/// `mapfile [-t] [-d delim] [-n count] [-s skip] [array]` (also
+/// `readarray`): reads standard input into an indexed array, one element
+/// per line, MAPFILE by default.
+pub fn mapfile(sh: &mut Shell, args: &[String]) -> i32 {
+    let (mut trim, mut delim, mut count, mut skip) = (false, b'\n', 0usize, 0usize);
+    let mut name = "MAPFILE".to_string();
+    let mut i = 1;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "-t" => trim = true,
+            "-d" | "-n" | "-s" | "-u" | "-C" | "-c" | "-O" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return usage(sh, &args[0], &format!("{}: option requires an argument", a));
+                };
+                match a.as_str() {
+                    "-d" => delim = v.bytes().next().unwrap_or(0),
+                    "-n" => count = v.parse().unwrap_or(0),
+                    "-s" => skip = v.parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+            "--" => {
+                if let Some(n) = args.get(i + 1) {
+                    name = n.clone();
+                }
+                break;
+            }
+            s if s.starts_with('-') && s.len() > 1 => return usage(sh, &args[0], &format!("{}: invalid option", s)),
+            s => {
+                name = s.to_string();
+                break;
+            }
+        }
+        i += 1;
+    }
+    let data = sys::read_to_end(0);
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut n = 0;
+    for (k, &b) in data.iter().enumerate() {
+        if b == delim {
+            let end = if trim { k } else { k + 1 };
+            if n >= skip {
+                items.push((None, String::from_utf8_lossy(&data[start..end]).into_owned()));
+            }
+            n += 1;
+            start = k + 1;
+            if count > 0 && items.len() >= count {
+                start = data.len();
+                break;
+            }
+        }
+    }
+    if start < data.len() && (count == 0 || items.len() < count) && n >= skip {
+        items.push((None, String::from_utf8_lossy(&data[start..]).into_owned()));
+    }
+    let _ = sh.unset_var(&name);
+    match sh.set_array(&name, items, false) {
+        Ok(()) => 0,
+        Err(e) => {
+            sh.error(&format!("{}: {}", args[0], e.0));
+            1
+        }
     }
 }

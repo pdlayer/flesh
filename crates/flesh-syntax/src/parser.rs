@@ -248,7 +248,13 @@ impl Parser {
 
     fn parse_cond(&mut self) -> Result<CompoundCommand> {
         self.consume(2, TokenKind::Keyword);
-        let e = self.cond_or()?;
+        // bash reads extended patterns inside [[ ]] whether or not extglob
+        // is on.
+        let saved = self.features.extglob;
+        self.features.extglob = true;
+        let e = self.cond_or();
+        self.features.extglob = saved;
+        let e = e?;
         self.skip_cond_space();
         if !self.word_at("]]") {
             return self.err("expected ']]'");
@@ -541,7 +547,7 @@ impl Parser {
                     self.consume(1, TokenKind::Operator);
                     true
                 }
-                Some(';') if self.peek_at(1) != Some(';') => {
+                Some(';') if !matches!(self.peek_at(1), Some(';') | Some('&')) => {
                     self.consume(1, TokenKind::Operator);
                     false
                 }
@@ -665,7 +671,7 @@ impl Parser {
     fn at_stop(&self, stops: &[&str]) -> bool {
         stops.iter().any(|&s| match s {
             ")" => self.peek() == Some(')'),
-            ";;" => self.starts_with(";;"),
+            ";;" => self.starts_with(";;") || self.starts_with(";&"),
             w => self.word_at(w),
         })
     }
@@ -707,7 +713,7 @@ impl Parser {
                     self.consume(1, TokenKind::Operator);
                     true
                 }
-                Some(';') if self.peek_at(1) != Some(';') => {
+                Some(';') if !matches!(self.peek_at(1), Some(';') | Some('&')) => {
                     self.consume(1, TokenKind::Operator);
                     false
                 }
@@ -944,13 +950,21 @@ impl Parser {
                 }
             }
             let body = self.parse_list(&[";;", "esac"], true)?;
-            arms.push(CaseArm { patterns, body });
-            if self.starts_with(";;") {
+            let end = if self.starts_with(";;&") {
+                self.consume(3, TokenKind::Operator);
+                CaseEnd::TestNext
+            } else if self.starts_with(";;") {
                 self.consume(2, TokenKind::Operator);
+                CaseEnd::Break
+            } else if self.starts_with(";&") {
+                self.consume(2, TokenKind::Operator);
+                CaseEnd::FallThrough
             } else {
+                arms.push(CaseArm { patterns, body, end: CaseEnd::Break });
                 self.expect_reserved("esac")?;
                 break;
-            }
+            };
+            arms.push(CaseArm { patterns, body, end });
         }
         Ok(CompoundCommand::Case { word, arms })
     }
@@ -1006,7 +1020,17 @@ impl Parser {
                         let text: String = self.s[span.start..span.end].iter().collect();
                         let mut sub = self.sub_parser(&text);
                         let w = sub.parse_word_until(|_| false, true)?;
-                        sc.words.push(Word { parts: w.parts, span });
+                        // As in bash, `local x=$v` neither splits nor globs
+                        // the value: expansions behave as if quoted.
+                        let parts = w
+                            .parts
+                            .into_iter()
+                            .map(|p| match p {
+                                WordPart::Param(_) | WordPart::CommandSubst(_) | WordPart::Arith(_) => WordPart::DoubleQuoted(vec![p]),
+                                other => other,
+                            })
+                            .collect();
+                        sc.words.push(Word { parts, span });
                     }
                     continue;
                 }

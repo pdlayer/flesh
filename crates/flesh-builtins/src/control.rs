@@ -81,7 +81,9 @@ pub fn return_(sh: &mut Shell, args: &[String]) -> i32 {
 }
 
 pub fn eval(sh: &mut Shell, args: &[String]) -> i32 {
-    let src = args[1..].join(" ");
+    // bash accepts `--` before the text, as with any builtin.
+    let start = if args.get(1).map(String::as_str) == Some("--") { 2 } else { 1 };
+    let src = args[start..].join(" ");
     sh.status = 0;
     sh.run_source(&src)
 }
@@ -114,7 +116,30 @@ pub fn dot(sh: &mut Shell, args: &[String]) -> i32 {
     let saved = if args.len() > 2 { Some(std::mem::replace(&mut sh.positional, args[2..].to_vec())) } else { None };
     sh.source_depth += 1;
     sh.status = 0;
+    // With arrays on, BASH_SOURCE[0] names the file being read, as in bash
+    // (bash-completion finds its completions directory through it). Only
+    // the innermost file is kept, not bash's whole call stack.
+    let saved_source = if sh.opts.arrays {
+        let old = sh.var("BASH_SOURCE").cloned();
+        let _ = sh.set_array("BASH_SOURCE", vec![(None, path.clone())], false);
+        Some(old)
+    } else {
+        None
+    };
     let st = sh.run_source(&src);
+    if let Some(old) = saved_source {
+        let _ = sh.unset_var("BASH_SOURCE");
+        if let Some(v) = old {
+            match &v.array {
+                Some(flesh_exec::Array::Indexed(m)) => {
+                    let _ = sh.set_array("BASH_SOURCE", m.values().map(|x| (None, x.clone())).collect(), false);
+                }
+                _ => {
+                    let _ = sh.set_var("BASH_SOURCE", &v.value);
+                }
+            }
+        }
+    }
     sh.source_depth -= 1;
     if let Some(p) = saved {
         sh.positional = p;

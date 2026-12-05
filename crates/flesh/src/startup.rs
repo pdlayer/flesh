@@ -85,5 +85,37 @@ pub fn run(sh: &mut Shell, login: bool) {
         // Failing to write it is harmless (read-only home, for example).
         let _ = std::fs::write(&rc, TEMPLATE);
     }
+    sh.opts.bashcomp = true;
     source(sh, &rc);
+    load_bash_completion(sh);
+}
+
+/// Where distributions and Homebrew install bash-completion.
+const BASH_COMPLETION_PATHS: &[&str] = &[
+    "/usr/share/bash-completion/bash_completion",
+    "/usr/local/share/bash-completion/bash_completion",
+    "/opt/homebrew/share/bash-completion/bash_completion",
+    "/etc/bash_completion",
+];
+
+/// With bash features on, loads the bash-completion collection, unless
+/// `set +o bashcomp` is in ~/.fleshrc or ~/.fleshrc loaded it already.
+/// $BASH_COMPLETION_PATH names a different file.
+fn load_bash_completion(sh: &mut Shell) {
+    if !sh.opts.bashcomp || sh.opts.get("bash") != Some(true) {
+        return;
+    }
+    if sh.has_function("_comp_initialize") || sh.has_function("_init_completion") {
+        return;
+    }
+    let custom = sh.get_var("BASH_COMPLETION_PATH").filter(|p| !p.is_empty());
+    let found = match custom {
+        Some(p) => Some(p),
+        None => BASH_COMPLETION_PATHS.iter().find(|p| std::path::Path::new(p).is_file()).map(|p| p.to_string()),
+    };
+    if let Some(path) = found {
+        let status = sh.status;
+        source(sh, &path);
+        sh.status = status;
+    }
 }
