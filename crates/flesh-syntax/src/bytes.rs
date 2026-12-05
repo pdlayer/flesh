@@ -27,22 +27,47 @@ pub fn raw_byte(c: char) -> Option<u8> {
 }
 
 /// Decodes arbitrary bytes into a Rust `String` without losing any byte.
+///
+/// Valid UTF-8 sequences whose code point falls inside the marker range
+/// `U+10FE80..=U+10FEFF` are escaped as four individual byte markers so
+/// `encode(&decode(x)) == x` holds for every possible byte slice `x`.
 pub fn decode(bytes: &[u8]) -> String {
+    let push_valid = |out: &mut String, s: &str| {
+        if !s.as_bytes().contains(&0xF4) {
+            out.push_str(s);
+            return;
+        }
+        let mut buf = [0u8; 4];
+        for c in s.chars() {
+            if raw_byte(c).is_some() {
+                for &b in c.encode_utf8(&mut buf).as_bytes() {
+                    out.push(char::from_u32(RAW_BASE | b as u32).unwrap());
+                }
+            } else {
+                out.push(c);
+            }
+        }
+    };
     if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_owned();
+        if !bytes.contains(&0xF4) {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(bytes.len());
+        push_valid(&mut out, s);
+        return out;
     }
     let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
     while !rest.is_empty() {
         match std::str::from_utf8(rest) {
             Ok(valid) => {
-                out.push_str(valid);
+                push_valid(&mut out, valid);
                 break;
             }
             Err(e) => {
                 let n = e.valid_up_to();
                 if n > 0 {
-                    out.push_str(std::str::from_utf8(&rest[..n]).unwrap());
+                    push_valid(&mut out, std::str::from_utf8(&rest[..n]).unwrap());
                 }
                 let b = rest[n];
                 // Invalid UTF-8 bytes are always >= 0x80.
@@ -117,5 +142,21 @@ mod tests {
         let all: Vec<u8> = (0u8..=255).collect();
         let s = decode(&all);
         assert_eq!(encode(&s), all);
+    }
+
+    #[test]
+    fn marker_range_has_no_collision() {
+        // Literal UTF-8 encodings of U+10FE80..=U+10FEFF must round-trip
+        // back to their 4-byte UTF-8 form, not collapse to single bytes.
+        for u in RAW_LO..=RAW_HI {
+            let c = char::from_u32(u).unwrap();
+            let mut buf = [0u8; 4];
+            let raw = c.encode_utf8(&mut buf).as_bytes();
+            let s = decode(raw);
+            assert_eq!(encode(&s), raw);
+        }
+        // Mixed with invalid bytes right next to a literal marker char.
+        let mixed = b"\x80\xF4\x8F\xBA\x80\xFF\xF4\x8F\xBB\xBF";
+        assert_eq!(encode(&decode(mixed)), mixed);
     }
 }
