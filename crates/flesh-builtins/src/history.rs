@@ -115,6 +115,7 @@ pub fn fc(sh: &mut Shell, args: &[String]) -> i32 {
             }
         }
         sh.out(&format!("{}\n", cmd));
+        sh.history_line = Some(cmd.clone());
         return sh.run_source(&cmd);
     }
 
@@ -174,6 +175,7 @@ pub fn fc(sh: &mut Shell, args: &[String]) -> i32 {
     match edited {
         Ok(src) if !src.trim().is_empty() => {
             sh.out(&src);
+            sh.history_line = Some(src.trim_end().to_string());
             sh.run_source(&src)
         }
         Ok(_) => 0,

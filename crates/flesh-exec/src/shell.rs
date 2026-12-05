@@ -28,6 +28,9 @@ pub struct Var {
     /// `declare -l` / `declare -u`: assigned values are lower/upper-cased.
     pub lower: bool,
     pub upper: bool,
+    /// `declare -n`: `value` names another variable, and reads, writes and
+    /// unsets of this one act on that one instead.
+    pub nameref: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,6 +440,9 @@ pub struct Shell {
     /// The last expansion error was failglob's: bash fails only that
     /// command instead of leaving a non-interactive shell.
     pub(crate) glob_failed: bool,
+    /// Set by `fc` to the command it ran, which then goes into history in
+    /// place of the `fc` line itself, as in bash.
+    pub history_line: Option<String>,
     /// Nesting of run_source (scripts, `.`, eval, traps): only the
     /// outermost one turns Flow::Discard back into Normal.
     run_depth: u32,
@@ -494,6 +500,7 @@ impl Shell {
             report_lines: false,
             shell_pid: sys::getpid(),
             glob_failed: false,
+            history_line: None,
             run_depth: 0,
             comp_opts: None,
             pending_comp_loads: std::cell::RefCell::new(Vec::new()),
@@ -535,7 +542,58 @@ impl Shell {
 
     // ---- variables ----
 
+    /// The variable a name stands for, following `declare -n` references
+    /// (at most 8 deep, so a loop of references cannot hang the shell).
+    pub fn resolved<'n>(&self, name: &'n str) -> std::borrow::Cow<'n, str> {
+        if !self.vars.get(name).is_some_and(|v| v.nameref && !v.value.is_empty()) {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        let mut n = name.to_string();
+        for _ in 0..8 {
+            match self.vars.get(&n) {
+                Some(v) if v.nameref && !v.value.is_empty() => n = v.value.clone(),
+                _ => break,
+            }
+        }
+        std::borrow::Cow::Owned(n)
+    }
+
+    /// Makes `name` a reference to `target` (`declare -n name=target`), or
+    /// clears that with `on` false. The reference itself is changed, not
+    /// what it points to.
+    pub fn set_nameref(&mut self, name: &str, target: Option<&str>, on: bool) -> Result<(), VarError> {
+        if target == Some(name) {
+            return Err(VarError(format!("{}: nameref variable self references not allowed", name)));
+        }
+        let v = self.vars.entry(name.to_string()).or_default();
+        if v.readonly {
+            return Err(VarError(format!("{}: is read only", name)));
+        }
+        v.nameref = on;
+        if let Some(t) = target {
+            v.value = t.to_string();
+            v.array = None;
+        }
+        Ok(())
+    }
+
+    /// Removes a variable itself even when it is a reference (`unset -n`).
+    pub fn unset_ref(&mut self, name: &str) -> Result<(), VarError> {
+        if self.vars.get(name).is_some_and(|v| v.readonly) {
+            return Err(VarError(format!("{}: is read only", name)));
+        }
+        self.vars.remove(name);
+        Ok(())
+    }
+
+    /// The variable itself, without following a `declare -n` reference.
+    pub fn var_raw(&self, name: &str) -> Option<&Var> {
+        self.vars.get(name)
+    }
+
     pub fn get_var(&self, name: &str) -> Option<String> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         let v = self.vars.get(name)?;
         match &v.array {
             // `$a` on an array means element 0, as in bash.
@@ -546,12 +604,16 @@ impl Shell {
     }
 
     pub fn var(&self, name: &str) -> Option<&Var> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         self.vars.get(name)
     }
 
     /// What an assignment stores, after the variable's `declare -i/-l/-u`
     /// attributes have been applied.
     fn transform_value(&mut self, name: &str, value: &str) -> Result<String, VarError> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         let Some(v) = self.vars.get(name) else { return Ok(value.to_string()) };
         let (integer, lower, upper) = (v.integer, v.lower, v.upper);
         let mut out = value.to_string();
@@ -567,6 +629,8 @@ impl Shell {
     }
 
     pub fn is_integer(&self, name: &str) -> bool {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         self.vars.get(name).is_some_and(|v| v.integer)
     }
 
@@ -592,6 +656,8 @@ impl Shell {
     }
 
     pub fn set_var(&mut self, name: &str, value: &str) -> Result<(), VarError> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         if self.vars.get(name).is_some_and(|v| v.readonly) {
             return Err(VarError(format!("{}: is read only", name)));
         }
@@ -619,15 +685,21 @@ impl Shell {
     // ---- arrays (bash) ----
 
     pub fn is_assoc(&self, name: &str) -> bool {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         matches!(self.vars.get(name).and_then(|v| v.array.as_ref()), Some(Array::Assoc(_)))
     }
 
     pub fn is_array(&self, name: &str) -> bool {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         self.vars.get(name).is_some_and(|v| v.array.is_some())
     }
 
     /// Creates an empty array, or converts a scalar into element 0.
     pub fn declare_array(&mut self, name: &str, assoc: bool) -> Result<(), VarError> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         let v = self.vars.entry(name.to_string()).or_default();
         if v.readonly {
             return Err(VarError(format!("{}: is read only", name)));
@@ -659,6 +731,8 @@ impl Shell {
     /// One element. `key` is the evaluated subscript: text for associative
     /// arrays, a number for indexed ones.
     pub fn array_get(&self, name: &str, key: &str) -> Option<String> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         let v = self.vars.get(name)?;
         match &v.array {
             Some(Array::Assoc(m)) => m.get(key).cloned(),
@@ -672,6 +746,8 @@ impl Shell {
     }
 
     pub fn array_values(&self, name: &str) -> Vec<String> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         match self.vars.get(name) {
             None => Vec::new(),
             Some(v) => match &v.array {
@@ -683,6 +759,8 @@ impl Shell {
     }
 
     pub fn array_keys(&self, name: &str) -> Vec<String> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         match self.vars.get(name) {
             None => Vec::new(),
             Some(v) => match &v.array {
@@ -694,6 +772,8 @@ impl Shell {
     }
 
     pub fn set_element(&mut self, name: &str, key: &str, value: &str, append: bool) -> Result<(), VarError> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         let owned;
         let value = if self.vars.get(name).is_some_and(|v| v.integer || v.lower || v.upper) {
             owned = self.transform_value(name, value)?;
@@ -730,6 +810,8 @@ impl Shell {
 
     /// `a=(...)` / `a+=(...)`. Items with a key come from `[k]=v`.
     pub fn set_array(&mut self, name: &str, items: Vec<(Option<String>, String)>, append: bool) -> Result<(), VarError> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         let assoc = self.is_assoc(name);
         if !append {
             if self.vars.get(name).is_some_and(|v| v.readonly) {
@@ -766,6 +848,8 @@ impl Shell {
     }
 
     pub fn unset_element(&mut self, name: &str, key: &str) {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         if let Some(v) = self.vars.get_mut(name) {
             match &mut v.array {
                 Some(Array::Assoc(m)) => {
@@ -813,6 +897,8 @@ impl Shell {
     /// value from the scope outside it shows again and later assignments
     /// go there. bash-completion passes results back to callers this way.
     pub fn unset_scoped(&mut self, name: &str) -> Result<(), VarError> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         let last = self.local_frames.len();
         let holder = self.local_frames.iter().rposition(|f| f.iter().any(|(n, _)| n == name));
         if let Some(i) = holder.filter(|&i| i + 1 < last) {
@@ -828,6 +914,8 @@ impl Shell {
     }
 
     pub fn unset_var(&mut self, name: &str) -> Result<(), VarError> {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         if self.vars.get(name).is_some_and(|v| v.readonly) {
             return Err(VarError(format!("{}: is read only", name)));
         }
@@ -837,10 +925,14 @@ impl Shell {
 
     /// Marks a variable exported, creating it unset-but-exported if needed.
     pub fn export_var(&mut self, name: &str) {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         self.vars.entry(name.to_string()).or_default().exported = true;
     }
 
     pub fn set_readonly(&mut self, name: &str) {
+        let resolved = self.resolved(name);
+        let name: &str = &resolved;
         self.vars.entry(name.to_string()).or_default().readonly = true;
     }
 
@@ -908,6 +1000,11 @@ impl Shell {
         let mut v: Vec<String> = self.builtins.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    /// A function's definition as it was written.
+    pub fn function_source(&self, name: &str) -> Option<String> {
+        self.functions.get(name).map(|f| f.source.clone())
     }
 
     pub fn function_names(&self) -> Vec<String> {

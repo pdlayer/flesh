@@ -65,6 +65,16 @@ pub fn kill(sh: &mut Shell, args: &[String]) -> i32 {
     match rest.first().map(String::as_str) {
         None => return usage(sh, "kill", "usage: kill [-s signal | -signal] pid | %job ..."),
         Some("-l") | Some("-L") => {
+            if let Some(st) = rest.get(1).filter(|s| s.parse::<i32>().is_err()) {
+                // `kill -l TERM` gives the number, as in bash.
+                return match sys::signal_number(st) {
+                    Some(n) => {
+                        sh.out(&format!("{}\n", n));
+                        0
+                    }
+                    None => usage(sh, "kill", &format!("{}: unknown signal", st)),
+                };
+            }
             if let Some(st) = rest.get(1) {
                 // `kill -l $?` turns an exit status back into a name.
                 let n: i32 = st.parse().unwrap_or(0);
@@ -77,7 +87,7 @@ pub fn kill(sh: &mut Shell, args: &[String]) -> i32 {
                     None => usage(sh, "kill", &format!("{}: unknown signal", st)),
                 };
             }
-            let names: Vec<&str> = sys::SIGNALS.iter().map(|(n, _)| *n).collect();
+            let names: Vec<String> = sys::all_signals().into_iter().map(|(n, _)| n).collect();
             sh.out(&format!("{}\n", names.join(" ")));
             return 0;
         }

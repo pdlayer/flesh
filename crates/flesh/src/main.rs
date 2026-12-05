@@ -325,6 +325,9 @@ fn open_history(sh: &mut Shell) {
 }
 
 fn record_history(sh: &mut Shell, line: &str, cwd: String, started: std::time::Instant) {
+    // `fc` asks for the command it ran to be saved instead of itself.
+    let replaced = sh.history_line.take();
+    let line = replaced.as_deref().unwrap_or(line);
     // A leading space keeps a command out of history, as in other shells:
     // handy for commands with passwords or tokens in them.
     if line.starts_with(' ') || line.trim().is_empty() {

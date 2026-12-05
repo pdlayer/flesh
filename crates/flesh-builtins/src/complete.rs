@@ -155,7 +155,7 @@ pub fn action_words(sh: &Shell, action: &str, word: &str) -> Vec<String> {
             })
             .filter_map(|j| j.desc.split_whitespace().next().map(str::to_string))
             .collect(),
-        "signal" => sys::SIGNALS.iter().map(|(n, _)| format!("SIG{}", n)).collect(),
+        "signal" => sys::all_signals().into_iter().map(|(n, _)| format!("SIG{}", n)).collect(),
         "setopt" => flesh_exec::OPTION_NAMES.iter().map(|(n, _)| n.to_string()).collect(),
         "service" => std::fs::read_dir("/etc/init.d")
             .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())

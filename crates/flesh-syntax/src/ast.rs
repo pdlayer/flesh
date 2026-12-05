@@ -50,6 +50,8 @@ pub enum Command {
 pub struct FunctionDef {
     pub name: String,
     pub body: Command,
+    /// The definition as written, for `declare -f` and `type`.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default)]

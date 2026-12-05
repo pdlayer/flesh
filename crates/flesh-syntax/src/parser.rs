@@ -995,7 +995,9 @@ impl Parser {
                     if !matches!(body, Command::Compound(..)) {
                         return self.err("function body must be a compound command");
                     }
-                    return Ok(Command::FunctionDef(std::rc::Rc::new(FunctionDef { name, body })));
+                    let start = sc.words[0].span.start;
+                    let source: String = self.s[start..self.pos].iter().collect();
+                    return Ok(Command::FunctionDef(std::rc::Rc::new(FunctionDef { name, body, source })));
                 }
                 _ => {}
             }

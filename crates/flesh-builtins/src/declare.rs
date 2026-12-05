@@ -11,7 +11,7 @@ fn quote(s: &str) -> String {
 
 /// One variable the way `declare -p` shows it, readable back by bash.
 fn describe(sh: &Shell, name: &str) -> Option<String> {
-    let v = sh.var(name)?;
+    let v = sh.var_raw(name)?;
     let mut flags = String::new();
     match &v.array {
         Some(Array::Indexed(_)) => flags.push('a'),
@@ -23,6 +23,9 @@ fn describe(sh: &Shell, name: &str) -> Option<String> {
     }
     if v.lower {
         flags.push('l');
+    }
+    if v.nameref {
+        flags.push('n');
     }
     if v.readonly {
         flags.push('r');
@@ -53,6 +56,7 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
         (false, false, false, false, false, false, false);
     let mut func_names_only = false;
     let (mut attr_i, mut attr_l, mut attr_u): (Option<bool>, Option<bool>, Option<bool>) = (None, None, None);
+    let mut attr_n: Option<bool> = None;
     let mut names = Vec::new();
     let mut options_done = false;
     for a in &args[1..] {
@@ -88,8 +92,9 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                             attr_l = None;
                         }
                     }
-                    // -n and -t are accepted and ignored for now.
-                    'n' | 't' => {}
+                    'n' => attr_n = Some(on),
+                    // -t (function tracing) is accepted and ignored.
+                    't' => {}
                     other => return usage(sh, cmd, &format!("-{}: invalid option", other)),
                 }
             }
@@ -102,8 +107,8 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
         return usage(sh, cmd, "-A needs `set -o assoc` (or `set -o bash`)");
     }
     if funcs {
-        // -F prints names only, as bash does; -f should print the
-        // definitions, which flesh cannot reproduce yet, so it names them.
+        // -F prints names only, as bash does; -f prints each definition as
+        // it was written (bash reformats it; flesh keeps the original text).
         let mut out = String::new();
         let mut st = 0;
         let defined = sh.function_names();
@@ -117,7 +122,7 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                 if func_names_only {
                     out.push_str(&format!("{}\n", f));
                 } else {
-                    out.push_str(&format!("declare -f {}\n", f));
+                    out.push_str(&format!("{}\n", sh.function_source(&f).unwrap_or_default()));
                 }
             }
         }
@@ -167,6 +172,21 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                 st = 1;
                 continue;
             }
+        }
+        if let Some(on) = attr_n {
+            // The reference itself: its value is the name it points to.
+            if let Err(e) = sh.set_nameref(&name, value.as_deref(), on) {
+                sh.error(&format!("{}: {}", cmd, e.0));
+                st = 1;
+                continue;
+            }
+            if export {
+                sh.export_var(&name);
+            }
+            if readonly {
+                sh.set_readonly(&name);
+            }
+            continue;
         }
         if attr_i.is_some() || attr_l.is_some() || attr_u.is_some() {
             sh.set_attrs(&name, attr_i, attr_l, attr_u);

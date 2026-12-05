@@ -152,7 +152,8 @@ their next prompt.
   numbers, `-r` newest first), `fc -s` runs the previous command again,
   `fc -s old=new git` the last `git` command with `old` replaced, and
   plain `fc` opens the previous command (or a range) in `$FCEDIT`,
-  `$EDITOR` or `vi` and runs what you save.
+  `$EDITOR` or `vi` and runs what you save. What `fc` ran goes into
+  history in place of the `fc` line itself.
 
 History lives in `~/.local/share/flesh/history` (or under
 `$XDG_DATA_HOME`), readable only by you. It also records where and when
@@ -400,6 +401,14 @@ script does:
 - `declare -i` (assignments are arithmetic, `n+=5` adds), `declare -l`
   and `-u` (values are lower- or upper-cased), also with `local`, and
   shown by `declare -p`
+- `declare -n ref=name` (also `local -n`): reads, writes and `unset` of
+  `ref` act on `name`, `unset -n ref` removes the reference itself
+- `[[ =~ ]]` picks the leftmost-longest match, as POSIX and bash do
+- a variable used in arithmetic that holds something other than a number
+  or one valid expression is an error, as in bash, not 0
+- realtime signals by bash's names: `kill -l RTMIN+3`, `kill -s RTMAX-2`,
+  `trap ... RTMIN+1`, also listed by `kill -l`, `trap -l` and
+  `compgen -A signal`
 - `$'...'` quoting with C escapes (`\n`, `\t`, `\e`, `\x41`, `\101`,
   `\u00e9`, `\cA`), part of POSIX since 2024
 - `unset` of a variable that is local to a calling function removes that
@@ -428,8 +437,8 @@ or the file named by `$BASH_COMPLETION_PATH`). Put `set +o bashcomp` in
 `~/.fleshrc` to skip it.
 
 Known differences from bash: arrays are not exported to programs (bash
-does not either), and `=~` picks the leftmost match the way most regex engines
-do, which in rare cases differs from bash's longest match.
+does not either), and `declare -f` prints a function as it was written
+rather than reformatted.
 
 ## Not yet
 

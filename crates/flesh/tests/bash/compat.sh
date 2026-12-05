@@ -42,3 +42,18 @@ declare -l b; declare -u b; b=mix; echo $b; declare -p b
 f() { local -i n=10; n+=5; echo "n=$n"; local -u s; s=abc; echo "$s"; }; f; echo "after [${n-unset}][${s-unset}]"
 declare -i e; e=7/2; echo $e; declare -i g+=3; echo $g
 declare -a arr; declare -u arr; arr=(x y); echo "${arr[@]}"
+t() { if [[ $1 =~ $2 ]]; then echo "Y [$2] -> ${BASH_REMATCH[*]}"; else echo "N [$2]"; fi; }
+t abcd '(a|ab)(c|bcd)'
+t xyz 'x|xy|xyz'
+t 'foo=bar=baz' '^([^=]*)=(.*)$'
+t abab '(ab|a)(bab)?'
+t 'id 42-ab!' '([0-9]+)-([a-z]+)'
+t aaa 'a*'
+x=1; declare -n r=x; echo "$r"; r=5; echo "$x"; declare -p r
+arr=(a b c); declare -n ra=arr; echo "${ra[1]} ${#ra[@]}"; ra[3]=d; echo "${arr[@]}"
+f() { local -n out=$1; out="set by f"; }; f res; echo "$res"
+g() { local -n list=$1; list+=(z); }; items=(x y); g items; echo "${items[@]}"
+unset r; echo "x=[${x-unset}]"; declare -p r 2>&1 | head -1
+y=2; declare -n q=y; unset -n q; echo "y=$y q=[${q-unset}]"
+kill -l RTMIN+3; kill -l 37; kill -l 50; kill -l SIGRTMAX-2
+y=3+4; echo $((y*2)); z=w; w=5; echo $((z+1)); u=""; echo $((u+1))

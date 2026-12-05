@@ -31,7 +31,7 @@ pub fn trap(sh: &mut Shell, args: &[String]) -> i32 {
         return 0;
     }
     if rest.first().map(String::as_str) == Some("-l") {
-        let names: Vec<String> = sys::SIGNALS.iter().map(|(n, x)| format!("{}) {}", x, n)).collect();
+        let names: Vec<String> = sys::all_signals().into_iter().map(|(n, x)| format!("{}) {}", x, n)).collect();
         sh.out(&format!("{}\n", names.join("\n")));
         return 0;
     }

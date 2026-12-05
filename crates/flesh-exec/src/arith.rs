@@ -120,7 +120,13 @@ impl Eval<'_> {
             None => match tokenize(&v) {
                 Ok(t) if !t.is_empty() => {
                     let mut sub = Eval { sh: self.sh, toks: t, pos: 0 };
-                    sub.comma(true)
+                    let n = sub.comma(true)?;
+                    // The whole value must be one expression, as in bash:
+                    // `x="a b"; $((x+1))` is an error, not 0.
+                    if sub.pos < sub.toks.len() {
+                        return Err(format!("{}: syntax error in expression", v));
+                    }
+                    Ok(n)
                 }
                 _ => Err(format!("{}: bad number", v)),
             },

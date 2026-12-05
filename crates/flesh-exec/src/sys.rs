@@ -288,18 +288,84 @@ pub const SIGNALS: &[(&str, i32)] = &[
     ("SYS", libc::SIGSYS),
 ];
 
-/// Accepts `TERM`, `SIGTERM`, `term` or `15`.
+/// The realtime signal range, when the system has one.
+pub fn realtime_range() -> Option<(i32, i32)> {
+    #[cfg(target_os = "linux")]
+    {
+        Some((libc::SIGRTMIN(), libc::SIGRTMAX()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Accepts `TERM`, `SIGTERM`, `term`, `15`, and realtime signals as
+/// `RTMIN`, `RTMIN+3`, `RTMAX-2` (with or without `SIG`).
 pub fn signal_number(name: &str) -> Option<i32> {
     if let Ok(n) = name.parse::<i32>() {
-        return (0..65).contains(&n).then_some(n);
+        let max = realtime_range().map_or(64, |(_, hi)| hi);
+        return (0..=max).contains(&n).then_some(n);
     }
     let upper = name.to_ascii_uppercase();
     let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
+    if let Some((lo, hi)) = realtime_range() {
+        let off = |s: &str| if s.is_empty() { Some(0) } else { s.parse::<i32>().ok() };
+        if let Some(rest) = bare.strip_prefix("RTMIN") {
+            let k = if rest.is_empty() { 0 } else { off(rest.strip_prefix('+')?)? };
+            return (lo + k <= hi).then_some(lo + k);
+        }
+        if let Some(rest) = bare.strip_prefix("RTMAX") {
+            let k = if rest.is_empty() { 0 } else { off(rest.strip_prefix('-')?)? };
+            return (hi - k >= lo).then_some(hi - k);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if bare == "STKFLT" {
+        return Some(libc::SIGSTKFLT);
+    }
     SIGNALS.iter().find(|(s, _)| *s == bare).map(|(_, n)| *n)
 }
 
-pub fn signal_name(n: i32) -> Option<&'static str> {
-    SIGNALS.iter().find(|(_, x)| *x == n).map(|(s, _)| *s)
+/// A signal's name without `SIG`, realtime ones the way bash names them:
+/// the lower half counts up from RTMIN, the upper half down from RTMAX.
+pub fn signal_name(n: i32) -> Option<String> {
+    if let Some(s) = SIGNALS.iter().find(|(_, x)| *x == n).map(|(s, _)| *s) {
+        return Some(s.to_string());
+    }
+    #[cfg(target_os = "linux")]
+    if n == libc::SIGSTKFLT {
+        return Some("STKFLT".into());
+    }
+    let (lo, hi) = realtime_range()?;
+    if !(lo..=hi).contains(&n) {
+        return None;
+    }
+    Some(if n == lo {
+        "RTMIN".into()
+    } else if n == hi {
+        "RTMAX".into()
+    } else if n - lo <= (hi - lo) / 2 {
+        format!("RTMIN+{}", n - lo)
+    } else {
+        format!("RTMAX-{}", hi - n)
+    })
+}
+
+/// Every signal with its number, in number order, realtime ones included.
+pub fn all_signals() -> Vec<(String, i32)> {
+    let mut v: Vec<(String, i32)> = SIGNALS.iter().map(|(s, n)| (s.to_string(), *n)).collect();
+    #[cfg(target_os = "linux")]
+    v.push(("STKFLT".into(), libc::SIGSTKFLT));
+    if let Some((lo, hi)) = realtime_range() {
+        for n in lo..=hi {
+            if let Some(name) = signal_name(n) {
+                v.push((name, n));
+            }
+        }
+    }
+    v.sort_by_key(|(_, n)| *n);
+    v
 }
 
 /// Raw waitpid; None when there is nothing (more) to wait for.

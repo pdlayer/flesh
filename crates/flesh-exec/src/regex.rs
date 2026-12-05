@@ -1,7 +1,8 @@
 //! A small POSIX extended regular expression engine for `[[ =~ ]]`.
 //! Written here rather than pulled in as a dependency; it covers what
 //! scripts use: . [] [^] [:class:] * + ? {n,m} | () ^ $ and the common
-//! \d \w \s shorthands. Matching is backtracking, leftmost-first.
+//! \d \w \s shorthands. Matching is backtracking; the result is the
+//! leftmost-longest match POSIX asks for.
 
 #[derive(Debug, Clone)]
 enum Node {
@@ -205,17 +206,26 @@ impl Regex {
         Ok(Regex { root, groups: p.groups })
     }
 
-    /// The first match: the whole match and each group, as char ranges.
+    /// The match POSIX (and so bash) picks: the leftmost start, and from
+    /// there the longest match; groups come from the first way, in greedy
+    /// order, of reaching that end. Returns the whole match and each group.
     pub fn captures(&self, text: &str) -> Option<Vec<Option<String>>> {
         let s: Vec<char> = text.chars().collect();
         for start in 0..=s.len() {
             let mut caps: Caps = vec![None; self.groups + 1];
-            let mut end = None;
-            if self.m(&self.root, &s, start, &mut caps, &mut |i, _| {
-                end = Some(i);
-                true
-            }) {
-                let end = end.unwrap();
+            let mut best: Option<(usize, Caps)> = None;
+            // Every way of matching is tried, to find the longest; a match
+            // reaching the end of the text cannot be beaten, and a budget
+            // keeps pathological patterns from running away.
+            let mut budget: u32 = 100_000;
+            self.m(&self.root, &s, start, &mut caps, &mut |i, c: &mut Caps| {
+                if best.as_ref().is_none_or(|(e, _)| i > *e) {
+                    best = Some((i, c.clone()));
+                }
+                budget -= 1;
+                i == s.len() || budget == 0
+            });
+            if let Some((end, mut caps)) = best {
                 caps[0] = Some((start, end));
                 return Some(caps.iter().map(|c| c.map(|(a, b)| s[a..b].iter().collect())).collect());
             }

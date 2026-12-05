@@ -52,12 +52,14 @@ pub fn readonly(sh: &mut Shell, args: &[String]) -> i32 {
 
 pub fn unset(sh: &mut Shell, args: &[String]) -> i32 {
     let mut functions = false;
+    let mut refs = false;
     let mut st = 0;
     let mut names = &args[1..];
     while let Some(a) = names.first() {
         match a.as_str() {
             "-f" => functions = true,
             "-v" => functions = false,
+            "-n" => refs = true,
             "--" => {
                 names = &names[1..];
                 break;
@@ -69,6 +71,11 @@ pub fn unset(sh: &mut Shell, args: &[String]) -> i32 {
     for n in names {
         if functions {
             sh.unset_function(n);
+        } else if refs {
+            if let Err(e) = sh.unset_ref(n) {
+                sh.error(&format!("unset: {}", e.0));
+                st = 1;
+            }
         } else if let Some((name, rest)) = n.split_once('[').filter(|_| n.ends_with(']') && sh.is_array(n.split('[').next().unwrap_or(""))) {
             let key = &rest[..rest.len() - 1];
             if key == "@" || key == "*" {
