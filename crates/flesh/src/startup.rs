@@ -25,6 +25,19 @@ const TEMPLATE: &str = r#"# ~/.fleshrc - read by every interactive flesh (not by
 # Prompt: \u user, \h host, \w directory, \$ is # for root, \e escape.
 # PS1='\e[32m\u@\h\e[0m \w \$ '
 
+# Or build the prompt from segments (this replaces PS1):
+# cwd user host char status duration jobs time git venv.
+# Options after a colon: cwd:depth=3, duration:min=2s, git:dirty,
+# time:seconds, any:color=STYLE.
+# prompt left cwd git:dirty char
+# prompt right status duration jobs
+# Shrink old prompts to "$ " once a command runs.
+# prompt transient on
+# Your own segment: the output of a function. --async runs it in the
+# background so a slow command never delays the prompt.
+# k8s() { kubectl config current-context 2>/dev/null; }
+# prompt segment k8s k8s --async --color cyan
+
 # Keep history in a plain text file instead of flesh's own log.
 # HISTFILE=~/.flesh_history
 

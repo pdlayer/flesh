@@ -308,10 +308,62 @@ fn record_history(sh: &mut Shell, line: &str, cwd: String, started: std::time::I
     }
 }
 
+/// Starts the background parts of the segment prompt (custom `--async`
+/// segments, git dirty state) and computes the synchronous custom ones.
+fn prepare_segments(sh: &mut Shell, cache: &mut HashMap<String, String>, wake: i32) {
+    let segs: Vec<flesh_exec::Segment> = sh.prompt.left.iter().chain(sh.prompt.right.iter()).cloned().collect();
+    for seg in segs {
+        if seg.name == "git" && seg.option("dirty").is_some() {
+            sh.spawn_capture(prompt::GIT_DIRTY, "git:dirty", wake);
+            continue;
+        }
+        let Some(custom) = sh.prompt.custom.get(&seg.name).cloned() else { continue };
+        if custom.is_async {
+            sh.spawn_capture(&custom.function, &seg.name, wake);
+        } else {
+            let out = sh.capture(&custom.function);
+            cache.insert(seg.name.clone(), out);
+        }
+    }
+}
+
+/// Reads finished background results: `key US value RS` messages.
+fn collect_async(fd: i32, cache: &mut HashMap<String, String>, pending: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 4096];
+    let mut changed = false;
+    while let Ok(n) = sys::read(fd, &mut buf) {
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&buf[..n]);
+    }
+    while let Some(end) = pending.iter().position(|&b| b == 0x1e) {
+        let msg: Vec<u8> = pending.drain(..=end).collect();
+        let text = String::from_utf8_lossy(&msg[..msg.len() - 1]).into_owned();
+        if let Some((k, v)) = text.split_once('\x1f') {
+            let v = v.trim_end_matches('\n').to_string();
+            if cache.get(k) != Some(&v) {
+                cache.insert(k.to_string(), v);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn run_editor(sh: &mut Shell) {
     let mut editor = Editor::new(0, 2);
     let mut warned = false;
     open_history(sh);
+    // One pipe for every background prompt helper; its read end wakes the
+    // editor so it can redraw the prompt with the new results.
+    let (wake_r, wake_w) = sys::pipe().unwrap_or((-1, -1));
+    if wake_r >= 0 {
+        unsafe { libc::fcntl(wake_r, libc::F_SETFL, libc::O_NONBLOCK) };
+    }
+    let mut seg_cache: HashMap<String, String> = HashMap::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut last_ms: u64 = 0;
     loop {
         if let Some(h) = sh.history.as_mut() {
             h.sync();
@@ -321,8 +373,24 @@ fn run_editor(sh: &mut Shell) {
         if sh.flow == Flow::Exit {
             return;
         }
-        let ps1 = prompt::render(sh, "PS1");
+        let segmented = !sh.opts.posix && !(sh.prompt.left.is_empty() && sh.prompt.right.is_empty());
+        if segmented && wake_w >= 0 {
+            prepare_segments(sh, &mut seg_cache, wake_w);
+        }
+        let ctx = prompt::Ctx { duration_ms: last_ms };
+        let ps1 = if segmented && !sh.prompt.left.is_empty() {
+            prompt::render_segments(sh, &sh.prompt.left, &seg_cache, &ctx, true)
+        } else {
+            prompt::render(sh, "PS1")
+        };
+        let rps = if segmented { prompt::render_segments(sh, &sh.prompt.right, &seg_cache, &ctx, false) } else { String::new() };
+        let transient = match sh.prompt.transient.clone() {
+            Some(t) if !sh.opts.posix => Some(prompt::render_text(sh, &t)),
+            _ => None,
+        };
         let ps2 = prompt::render(sh, "PS2");
+        let cache_cell = RefCell::new(std::mem::take(&mut seg_cache));
+        let pending_cell = RefCell::new(std::mem::take(&mut pending));
         let theme = Theme::new(&sh.colors);
         let result = {
             let shr: &Shell = sh;
@@ -346,6 +414,15 @@ fn run_editor(sh: &mut Shell) {
             };
             let cwd = shr.get_var("PWD").unwrap_or_default();
             let suggest = |text: &str| shr.history.as_ref().and_then(|h| h.suggest(text, &cwd));
+            let refresh = || -> Option<(String, String)> {
+                let mut cache = cache_cell.borrow_mut();
+                if !collect_async(wake_r, &mut cache, &mut pending_cell.borrow_mut()) {
+                    return None;
+                }
+                let left = if shr.prompt.left.is_empty() { ps1.clone() } else { prompt::render_segments(shr, &shr.prompt.left, &cache, &ctx, true) };
+                let right = prompt::render_segments(shr, &shr.prompt.right, &cache, &ctx, false);
+                Some((left, right))
+            };
             let req = Request {
                 prompt: &ps1,
                 continuation: &ps2,
@@ -354,14 +431,21 @@ fn run_editor(sh: &mut Shell) {
                 theme: &theme,
                 history: shr.history.as_ref().map(|h| h.commands()).unwrap_or(&[]),
                 suggest: if shr.opts.suggest { Some(&suggest) } else { None },
+                right_prompt: &rps,
+                transient: transient.as_deref(),
+                wake_fd: if segmented { wake_r } else { -1 },
+                refresh: Some(&refresh),
             };
             editor.read(&req)
         };
+        seg_cache = cache_cell.into_inner();
+        pending = pending_cell.into_inner();
         match result {
             Ok(ReadResult::Line(line)) => {
                 let cwd = sh.get_var("PWD").unwrap_or_default();
                 let started = std::time::Instant::now();
                 let go_on = run_line(sh, &line, &mut warned);
+                last_ms = started.elapsed().as_millis() as u64;
                 record_history(sh, &line, cwd, started);
                 if !go_on {
                     return;

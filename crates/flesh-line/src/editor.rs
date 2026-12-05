@@ -27,6 +27,14 @@ pub struct Request<'a> {
     pub history: &'a [String],
     /// A full command to offer for what has been typed so far.
     pub suggest: Option<&'a dyn Fn(&str) -> Option<String>>,
+    /// Shown at the right edge of the first line when there is room.
+    pub right_prompt: &'a str,
+    /// What the prompt shrinks to once the line is accepted.
+    pub transient: Option<&'a str>,
+    /// Readable when background prompt parts have new results; then
+    /// `refresh` gives the new (prompt, right prompt).
+    pub wake_fd: i32,
+    pub refresh: Option<&'a dyn Fn() -> Option<(String, String)>>,
 }
 
 pub struct Editor {
@@ -48,6 +56,10 @@ struct State {
     /// Screen row of the cursor relative to the prompt's last line, as of
     /// the last redraw; needed to get back to the start.
     cursor_row: usize,
+    /// Rows the prompt takes above its last line, as of the last redraw.
+    head_rows: usize,
+    prompt: String,
+    right: String,
     history_pos: usize,
     /// The unfinished line, kept while browsing history.
     edited: Vec<char>,
@@ -65,17 +77,16 @@ impl Editor {
 
     pub fn read(&mut self, req: &Request) -> std::io::Result<ReadResult> {
         let raw = RawMode::enable(self.input)?;
-        let (head, tail) = match req.prompt.rfind('\n') {
-            Some(i) => (&req.prompt[..=i], &req.prompt[i + 1..]),
-            None => ("", req.prompt),
-        };
         // Bracketed paste: pasted text arrives marked, so a pasted newline
         // inserts a line instead of running half a command.
-        let _ = write_all(self.output, format!("\x1b[?2004h{}", head).as_bytes());
+        let _ = write_all(self.output, b"\x1b[?2004h");
         let mut st = State {
             buf: Vec::new(),
             cursor: 0,
             cursor_row: 0,
+            head_rows: 0,
+            prompt: req.prompt.to_string(),
+            right: req.right_prompt.to_string(),
             history_pos: req.history.len(),
             edited: Vec::new(),
             prefix: String::new(),
@@ -83,20 +94,36 @@ impl Editor {
             search: None,
         };
         let mut keys = KeyReader::new(self.input);
-        self.render(&mut st, tail, req);
+        self.render(&mut st, req);
         let result = loop {
+            match keys.wait_other(req.wake_fd) {
+                Ok(true) => {
+                    if let Some((p, r)) = req.refresh.and_then(|f| f()) {
+                        st.prompt = p;
+                        st.right = r;
+                    }
+                    self.render(&mut st, req);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    self.render(&mut st, req);
+                    continue;
+                }
+                Err(_) => {}
+            }
             let key = match keys.read_key() {
                 Ok(k) => k,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     // Usually a window resize: redraw for the new width.
-                    self.render(&mut st, tail, req);
+                    self.render(&mut st, req);
                     continue;
                 }
                 Err(_) => break ReadResult::Eof,
             };
-            match self.handle(&mut st, key, req, head, tail) {
+            match self.handle(&mut st, key, req) {
                 Some(r) => break r,
-                None => self.render(&mut st, tail, req),
+                None => self.render(&mut st, req),
             }
         };
         let _ = write_all(self.output, b"\x1b[?2004l");
@@ -104,7 +131,7 @@ impl Editor {
         Ok(result)
     }
 
-    fn handle(&mut self, st: &mut State, key: Key, req: &Request, head: &str, tail: &str) -> Option<ReadResult> {
+    fn handle(&mut self, st: &mut State, key: Key, req: &Request) -> Option<ReadResult> {
         let text = |st: &State| st.buf.iter().collect::<String>();
         let key = match self.handle_search(st, key, req) {
             Some(k) => k,
@@ -136,19 +163,19 @@ impl Editor {
             Key::Enter => {
                 let line = text(st);
                 if (req.is_complete)(&line) {
-                    self.finish(st, tail, req, "\n");
+                    self.finish(st, req, "\n", true);
                     return Some(ReadResult::Line(line));
                 }
                 self.insert(st, "\n");
             }
             Key::AltEnter => self.insert(st, "\n"),
             Key::Ctrl('c') => {
-                self.finish(st, tail, req, "^C\n");
+                self.finish(st, req, "^C\n", false);
                 return Some(ReadResult::Interrupted);
             }
             Key::Ctrl('d') => {
                 if st.buf.is_empty() {
-                    self.finish(st, tail, req, "\n");
+                    self.finish(st, req, "\n", true);
                     return Some(ReadResult::Eof);
                 }
                 if st.cursor < st.buf.len() {
@@ -225,8 +252,9 @@ impl Editor {
                 st.search = Some(Search { query: String::new(), found: None, original: st.buf.clone() });
             }
             Key::Ctrl('l') => {
-                let _ = write_all(self.output, format!("\x1b[H\x1b[2J{}", head).as_bytes());
+                let _ = write_all(self.output, b"\x1b[H\x1b[2J");
                 st.cursor_row = 0;
+                st.head_rows = 0;
             }
             _ => {}
         }
@@ -291,15 +319,28 @@ impl Editor {
     }
 
     /// Draws the final state with the cursor at the end and moves on.
-    fn finish(&mut self, st: &mut State, tail: &str, req: &Request, after: &str) {
+    /// `accepted` lines get the transient prompt, so the scrollback keeps
+    /// commands without the full prompt around them.
+    fn finish(&mut self, st: &mut State, req: &Request, after: &str, accepted: bool) {
         st.cursor = st.buf.len();
         st.search = None;
+        if accepted {
+            if let Some(t) = req.transient {
+                st.prompt = t.to_string();
+                st.right.clear();
+            }
+        }
         let quiet = Request { suggest: None, ..*req };
-        self.render(st, tail, &quiet);
+        self.render(st, &quiet);
         let _ = write_all(self.output, after.as_bytes());
     }
 
-    fn render(&mut self, st: &mut State, prompt: &str, req: &Request) {
+    fn render(&mut self, st: &mut State, req: &Request) {
+        let full_prompt = st.prompt.clone();
+        let (head, prompt) = match full_prompt.rfind('\n') {
+            Some(i) => (&full_prompt[..=i], &full_prompt[i + 1..]),
+            None => ("", full_prompt.as_str()),
+        };
         let search_prompt;
         let prompt = match &st.search {
             Some(s) => {
@@ -325,11 +366,36 @@ impl Editor {
         };
 
         let mut out = String::new();
-        if st.cursor_row > 0 {
-            out.push_str(&format!("\x1b[{}A", st.cursor_row));
+        let up = st.cursor_row + st.head_rows;
+        if up > 0 {
+            out.push_str(&format!("\x1b[{}A", up));
         }
         out.push_str("\r\x1b[J");
+        out.push_str(&head.replace('\n', "\r\n"));
+        st.head_rows = head
+            .split('\n')
+            .take(head.matches('\n').count())
+            .map(|l| {
+                let w = str_width(l);
+                if w == 0 {
+                    1
+                } else {
+                    1 + (w - 1) / width
+                }
+            })
+            .sum();
         out.push_str(prompt);
+        // The right prompt goes on the first line only if the line still
+        // has room for it; it is never worth hiding typed text.
+        let rw = str_width(&st.right);
+        let first_line: usize = st.buf.iter().take_while(|&&c| c != '\n').map(|&c| char_width(c)).sum::<usize>()
+            + st.suggestion.chars().map(char_width).sum::<usize>();
+        if rw > 0 && st.search.is_none() && pw + first_line + rw + 2 <= width {
+            out.push_str(&format!("\r\x1b[{}C{}\x1b[0m\r", width - rw, st.right));
+            if pw > 0 {
+                out.push_str(&format!("\x1b[{}C", pw));
+            }
+        }
 
         // Walk the text the way the terminal will lay it out, to know
         // where the cursor ends up.

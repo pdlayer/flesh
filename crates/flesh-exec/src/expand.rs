@@ -258,6 +258,47 @@ impl Shell {
         }
     }
 
+    /// Runs source text in a subshell and returns its output, like `$(...)`.
+    pub fn capture(&mut self, src: &str) -> String {
+        match flesh_syntax::Parser::new(src).parse_all() {
+            Ok(prog) => {
+                let status = self.status;
+                let out = self.command_subst(&prog);
+                self.status = status;
+                self.cmdsub_status = None;
+                out
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Starts `src` in the background; when it finishes, one message
+    /// `key US output RS` is written to `fd`. Messages stay under PIPE_BUF
+    /// so several of them never interleave.
+    pub fn spawn_capture(&mut self, src: &str, key: &str, fd: i32) -> bool {
+        match sys::fork() {
+            Ok(0) => {
+                self.enter_child();
+                // A prompt helper must never read the keyboard or print noise.
+                if let Ok(null) = sys::open("/dev/null", libc::O_RDWR) {
+                    let _ = sys::dup2(null, 0);
+                    let _ = sys::dup2(null, 2);
+                    sys::close(null);
+                }
+                let out = self.capture(src).replace(['\x1e', '\x1f'], "");
+                let mut msg = format!("{}\x1f{}", key, out);
+                while msg.len() > 3000 {
+                    msg.pop();
+                }
+                msg.push('\x1e');
+                let _ = sys::write_all(fd, msg.as_bytes());
+                sys::exit(0);
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
     fn command_subst(&mut self, prog: &Program) -> String {
         let (r, w) = match sys::pipe() {
             Ok(p) => p,

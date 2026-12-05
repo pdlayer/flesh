@@ -12,8 +12,8 @@ flesh aims to be two things at once:
 
 > Status: **0.1 / early**. flesh runs scripts and interactive sessions
 > with its own line editor, syntax highlighting, shared history with
-> suggestions, and job control. Tab completions and the segment prompt
-> are not there yet. See
+> suggestions, a segment prompt and job control. Tab completions are not
+> there yet. See
 > [What works today](#what-works-today).
 
 ## Install
@@ -78,7 +78,7 @@ The POSIX shell language:
 
 Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
 `color` `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts`
-`history` `jobs` `kill`
+`history` `jobs` `kill` `prompt`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
 
@@ -187,6 +187,53 @@ PS1='\e[32m\u@\h\e[0m \w \$ '
 ```
 
 In strict POSIX mode (`sh`, `--posix`) only variables are expanded.
+
+#### Segment prompt
+
+Instead of writing a PS1 string you can list what the prompt should show:
+
+```sh
+prompt left  cwd git:dirty char
+prompt right status duration jobs
+prompt transient on
+```
+
+| Segment | Shows |
+|---|---|
+| `cwd` | current directory, `~` for home; `cwd:depth=3` keeps the last 3 parts |
+| `user`, `host` | user and short host name |
+| `char` | `$`, or `#` for root; red after a failed command |
+| `status` | exit status of the last command if it failed (`INT` for Ctrl+C) |
+| `duration` | how long the last command took, if longer than `duration:min=2s` |
+| `jobs` | number of background or stopped jobs |
+| `time` | current time; `time:seconds` adds seconds |
+| `git` | current branch, read directly from `.git`; `git:dirty` adds `*` for uncommitted changes, checked in the background |
+| `venv` | active Python virtualenv or conda environment |
+
+Empty segments disappear. Any segment takes `:color=STYLE` with the same
+styles as `color`, and options combine with commas:
+`duration:min=5s,color=brightyellow`.
+
+The right prompt sits at the end of the first line and steps aside when
+what you type needs the room. `prompt transient on` shrinks the prompt of
+every finished command to `$ `, so scrollback shows commands, not
+prompts; give your own text with `prompt transient '> '`, or turn it off
+with `prompt transient off`.
+
+Your own segments are the output of a shell function:
+
+```sh
+k8s() { kubectl config current-context 2>/dev/null; }
+prompt segment k8s k8s --async --color cyan
+prompt right k8s duration
+```
+
+`--async` runs the function in the background: the prompt appears at once
+and the segment fills in when the result is ready. Without it the prompt
+waits for the function.
+
+`prompt` alone prints the current setup as commands, `prompt reset` goes
+back to PS1.
 
 ### Jobs
 

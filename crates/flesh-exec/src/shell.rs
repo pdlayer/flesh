@@ -124,6 +124,37 @@ pub enum Flow {
     Exit,
 }
 
+/// One prompt segment as configured, e.g. `duration:min=2s`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Segment {
+    pub name: String,
+    pub options: Vec<(String, String)>,
+}
+
+impl Segment {
+    pub fn option(&self, key: &str) -> Option<&str> {
+        self.options.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+}
+
+/// A segment defined with `prompt segment`: the output of a function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSegment {
+    pub function: String,
+    /// Run in the background so a slow command never delays the prompt.
+    pub is_async: bool,
+    pub style: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PromptConfig {
+    pub left: Vec<Segment>,
+    pub right: Vec<Segment>,
+    /// What an accepted command line's prompt shrinks to, if set.
+    pub transient: Option<String>,
+    pub custom: HashMap<String, CustomSegment>,
+}
+
 #[derive(Debug)]
 pub struct VarError(pub String);
 
@@ -161,6 +192,7 @@ pub struct Shell {
     pub colors: HashMap<String, String>,
     /// Command history; only interactive shells have one.
     pub history: Option<flesh_history::History>,
+    pub prompt: PromptConfig,
     pub(crate) functions: HashMap<String, Rc<FunctionDef>>,
     builtins: HashMap<String, Builtin>,
     pub loop_depth: u32,
@@ -201,6 +233,7 @@ impl Shell {
             getopts_optind: String::new(),
             colors: HashMap::new(),
             history: None,
+            prompt: PromptConfig::default(),
             functions: HashMap::new(),
             builtins: HashMap::new(),
             loop_depth: 0,

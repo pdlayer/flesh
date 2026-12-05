@@ -76,6 +76,23 @@ impl KeyReader {
         Ok(Some(self.buf.remove(0)))
     }
 
+    /// Waits until a key or `other` is readable, without consuming
+    /// anything. True means `other` is ready and no key is pending.
+    pub fn wait_other(&mut self, other: i32) -> io::Result<bool> {
+        if !self.buf.is_empty() || other < 0 {
+            return Ok(false);
+        }
+        let mut fds = [
+            libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: other, events: libc::POLLIN, revents: 0 },
+        ];
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fds[0].revents == 0 && fds[1].revents != 0)
+    }
+
     /// Blocks until a key arrives. An `Interrupted` error means a signal
     /// (such as a window resize) arrived first.
     pub fn read_key(&mut self) -> io::Result<Key> {

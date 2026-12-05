@@ -8,6 +8,7 @@ mod io;
 mod jobs;
 mod misc;
 mod opts;
+pub mod prompt;
 mod test;
 mod trap;
 mod vars;
@@ -56,6 +57,7 @@ pub fn register(sh: &mut Shell) {
         ("unalias", opts::unalias),
         ("color", color::color),
         ("history", history::history),
+        ("prompt", prompt::prompt),
     ];
     for (name, f) in special {
         sh.register_builtin(name, *f, true);
