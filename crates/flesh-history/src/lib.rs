@@ -56,6 +56,7 @@ pub enum Format {
     Text,
 }
 
+#[derive(Clone)]
 pub struct History {
     path: PathBuf,
     format: Format,

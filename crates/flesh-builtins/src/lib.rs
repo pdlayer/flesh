@@ -1,6 +1,7 @@
 //! Builtin commands of the flesh shell.
 
 mod color;
+pub mod complete;
 mod control;
 mod fs;
 mod history;
@@ -58,6 +59,8 @@ pub fn register(sh: &mut Shell) {
         ("color", color::color),
         ("history", history::history),
         ("prompt", prompt::prompt),
+        ("complete", complete::complete),
+        ("compgen", complete::compgen),
     ];
     for (name, f) in special {
         sh.register_builtin(name, *f, true);

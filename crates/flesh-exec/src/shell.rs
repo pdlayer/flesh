@@ -155,6 +155,22 @@ pub struct PromptConfig {
     pub custom: HashMap<String, CustomSegment>,
 }
 
+/// A completion specification set with `complete`, as in bash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompSpec {
+    /// Generators such as "file", "directory", "command", "variable".
+    pub actions: Vec<String>,
+    pub wordlist: Option<String>,
+    pub function: Option<String>,
+    pub command: Option<String>,
+    pub filter: Option<String>,
+    pub prefix: String,
+    pub suffix: String,
+    /// `-o` options: nospace, filenames, default, dirnames, plusdirs,
+    /// bashdefault, nosort.
+    pub options: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct VarError(pub String);
 
@@ -164,6 +180,7 @@ impl std::fmt::Display for VarError {
     }
 }
 
+#[derive(Clone)]
 pub struct Shell {
     vars: HashMap<String, Var>,
     pub positional: Vec<String>,
@@ -193,6 +210,8 @@ pub struct Shell {
     /// Command history; only interactive shells have one.
     pub history: Option<flesh_history::History>,
     pub prompt: PromptConfig,
+    /// `complete` specifications by command name.
+    pub completions: HashMap<String, CompSpec>,
     pub(crate) functions: HashMap<String, Rc<FunctionDef>>,
     builtins: HashMap<String, Builtin>,
     pub loop_depth: u32,
@@ -234,6 +253,7 @@ impl Shell {
             colors: HashMap::new(),
             history: None,
             prompt: PromptConfig::default(),
+            completions: HashMap::new(),
             functions: HashMap::new(),
             builtins: HashMap::new(),
             loop_depth: 0,
@@ -366,6 +386,18 @@ impl Shell {
 
     pub fn builtin(&self, name: &str) -> Option<Builtin> {
         self.builtins.get(name).copied()
+    }
+
+    pub fn builtin_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.builtins.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn function_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.functions.keys().cloned().collect();
+        v.sort();
+        v
     }
 
     pub fn has_function(&self, name: &str) -> bool {

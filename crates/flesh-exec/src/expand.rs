@@ -272,6 +272,47 @@ impl Shell {
         }
     }
 
+    /// Runs `src` in a child process and returns its standard output,
+    /// without changing anything in this shell. Completion helpers run
+    /// this way while the editor holds the shell; `timeout` seconds stop a
+    /// helper that hangs from freezing the command line.
+    pub fn capture_detached(&self, src: &str, timeout: u32) -> String {
+        let Ok((r, w)) = sys::pipe() else { return String::new() };
+        match sys::fork() {
+            Ok(0) => {
+                let mut child = self.clone();
+                child.enter_child();
+                unsafe { libc::alarm(timeout) };
+                sys::close(r);
+                if let Ok(null) = sys::open("/dev/null", libc::O_RDWR) {
+                    let _ = sys::dup2(null, 0);
+                    let _ = sys::dup2(null, 2);
+                    sys::close(null);
+                }
+                let _ = sys::dup2(w, 1);
+                sys::close(w);
+                child.run_source(src);
+                child.exit_child();
+            }
+            Ok(pid) => {
+                sys::close(w);
+                let out = sys::read_to_end(r);
+                sys::close(r);
+                sys::wait_pid(pid);
+                let mut s = String::from_utf8_lossy(&out).into_owned();
+                while s.ends_with('\n') {
+                    s.pop();
+                }
+                s
+            }
+            Err(_) => {
+                sys::close(r);
+                sys::close(w);
+                String::new()
+            }
+        }
+    }
+
     /// Starts `src` in the background; when it finishes, one message
     /// `key US output RS` is written to `fd`. Messages stay under PIPE_BUF
     /// so several of them never interleave.

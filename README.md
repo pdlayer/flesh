@@ -12,8 +12,7 @@ flesh aims to be two things at once:
 
 > Status: **0.1 / early**. flesh runs scripts and interactive sessions
 > with its own line editor, syntax highlighting, shared history with
-> suggestions, a segment prompt and job control. Tab completions are not
-> there yet. See
+> suggestions, a segment prompt, Tab completion and job control. See
 > [What works today](#what-works-today).
 
 ## Install
@@ -78,7 +77,7 @@ The POSIX shell language:
 
 Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
 `color` `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts`
-`history` `jobs` `kill` `prompt`
+`history` `jobs` `kill` `prompt` `complete` `compgen`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
 
@@ -98,6 +97,7 @@ flesh has its own line editor with the usual readline keys:
 | `Ctrl+T` | swap two characters |
 | `Up` `Down` / `Ctrl+P` `Ctrl+N` | previous / next command from history |
 | `Ctrl+R` | search history |
+| `Tab` | complete; press twice to list the choices |
 | `Ctrl+L` | clear the screen |
 | `Ctrl+C` | drop the line |
 | `Alt+Enter` | new line without running |
@@ -135,6 +135,51 @@ To see exactly what is stored, run `flesh --dump-history`. It prints one
 line per command with its time, duration, exit status, session and
 directory, and points out damaged or half-written records. Give it a path
 to inspect another file: `flesh --dump-history /path/to/history`.
+
+### Tab completion
+
+`Tab` completes what you are typing:
+
+- the command name: aliases, functions, builtins and programs in `PATH`
+- file and directory names, with spaces and special characters escaped
+  for you (or kept inside the quotes you opened)
+- `$VARIABLE` and `${VARIABLE` names
+- options of most programs: type `-` or `--` and press `Tab`. flesh reads
+  the program's `--help` output the first time you ask (the program runs
+  with no input and is stopped after a second) and shows each option with
+  its description
+- the file name after `>`, `<` and `>>`
+- after `sudo`, `env`, `nohup`, `xargs` and similar, the next word is a
+  command again
+
+If there is one match it is inserted; if several share a beginning, that
+part is inserted; press `Tab` again to see them all.
+
+#### Your own completions
+
+flesh understands bash's `complete` and `compgen`:
+
+```sh
+complete -d mkcd                      # directories only
+complete -W 'start stop status' svc   # a fixed list
+complete -c sudo-like                 # command names
+
+# A function: it receives the command, the current word and the previous
+# word, and prints the candidates.
+_deploy() { compgen -W "$(ls ~/deploy)" -- "$2"; }
+complete -F _deploy deploy
+```
+
+`compgen` prints candidates the same way bash does, with the same
+options: `-W`, `-A action`, `-a -b -c -d -e -f -g -j -k -u -v`, `-X`,
+`-P`, `-S`, `-o nospace|filenames|default|dirnames|plusdirs|nosort`.
+`complete -p` lists the specifications, `complete -r name` removes one.
+
+One difference for now: bash completion functions put their answers in
+the `COMPREPLY` array, and flesh does not have arrays yet, so a `-F`
+function prints its candidates instead, one per line. This also means the
+big bash-completion collection does not work in flesh yet; it will once
+bash features (arrays, `[[ ]]`, `local`) arrive.
 
 ### Suggestions
 
@@ -259,7 +304,7 @@ output.
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- completions (Tab)
+- the bash-completion collection (needs arrays, see above)
 - `fc`
 - vi editing mode
 - the segment prompt (`prompt left ...`) and `~/.fleshrc`

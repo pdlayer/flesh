@@ -6,6 +6,7 @@ use flesh_exec::{sys, Flow, Options, Shell};
 use flesh_line::{Editor, ReadResult, Request, Theme};
 use flesh_syntax::Parser;
 
+mod complete;
 mod dump;
 mod prompt;
 mod startup;
@@ -414,6 +415,7 @@ fn run_editor(sh: &mut Shell) {
             };
             let cwd = shr.get_var("PWD").unwrap_or_default();
             let suggest = |text: &str| shr.history.as_ref().and_then(|h| h.suggest(text, &cwd));
+            let complete_fn = |text: &str, cursor: usize| complete::complete(shr, text, cursor);
             let refresh = || -> Option<(String, String)> {
                 let mut cache = cache_cell.borrow_mut();
                 if !collect_async(wake_r, &mut cache, &mut pending_cell.borrow_mut()) {
@@ -435,6 +437,7 @@ fn run_editor(sh: &mut Shell) {
                 transient: transient.as_deref(),
                 wake_fd: if segmented { wake_r } else { -1 },
                 refresh: Some(&refresh),
+                complete: Some(&complete_fn),
             };
             editor.read(&req)
         };

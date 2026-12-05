@@ -6,6 +6,26 @@ use flesh_term::{char_width, columns, str_width, write_all, Key, KeyReader, RawM
 
 use crate::{Role, Theme};
 
+/// One Tab completion choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// Text that replaces the word, already quoted for its place.
+    pub insert: String,
+    /// Added when this is the only choice: a space, `/` for directories,
+    /// a closing quote.
+    pub suffix: String,
+    /// How it is shown in the list.
+    pub display: String,
+    pub desc: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Completion {
+    /// Character index where the replaced text starts; it ends at the cursor.
+    pub start: usize,
+    pub items: Vec<Candidate>,
+}
+
 pub enum ReadResult {
     Line(String),
     /// Ctrl+D on an empty line, or the terminal went away.
@@ -35,6 +55,8 @@ pub struct Request<'a> {
     /// `refresh` gives the new (prompt, right prompt).
     pub wake_fd: i32,
     pub refresh: Option<&'a dyn Fn() -> Option<(String, String)>>,
+    /// Candidates for the text and cursor position, for Tab.
+    pub complete: Option<&'a dyn Fn(&str, usize) -> Option<Completion>>,
 }
 
 pub struct Editor {
@@ -58,6 +80,10 @@ struct State {
     cursor_row: usize,
     /// Rows the prompt takes above its last line, as of the last redraw.
     head_rows: usize,
+    /// Last screen row the line occupies, relative to the prompt's last line.
+    end_row: usize,
+    /// Tab pressed twice without progress shows the list.
+    tab_listed: bool,
     prompt: String,
     right: String,
     history_pos: usize,
@@ -85,6 +111,8 @@ impl Editor {
             cursor: 0,
             cursor_row: 0,
             head_rows: 0,
+            end_row: 0,
+            tab_listed: false,
             prompt: req.prompt.to_string(),
             right: req.right_prompt.to_string(),
             history_pos: req.history.len(),
@@ -156,6 +184,9 @@ impl Editor {
                 _ => {}
             }
         }
+        if key != Key::Tab {
+            st.tab_listed = false;
+        }
         if !matches!(key, Key::Up | Key::Down | Key::Ctrl('p') | Key::Ctrl('n')) {
             st.history_pos = req.history.len();
         }
@@ -184,7 +215,10 @@ impl Editor {
             }
             Key::Char(c) => self.insert(st, &c.to_string()),
             Key::Paste(s) => self.insert(st, &s),
-            Key::Tab => {}
+            Key::Tab => {
+                self.tab(st, req);
+                return None;
+            }
             Key::Backspace | Key::Ctrl('h') => {
                 if st.cursor > 0 {
                     st.cursor -= 1;
@@ -319,6 +353,87 @@ impl Editor {
     }
 
     /// Draws the final state with the cursor at the end and moves on.
+    fn tab(&mut self, st: &mut State, req: &Request) {
+        let Some(f) = req.complete else { return };
+        let text: String = st.buf.iter().collect();
+        let Some(c) = f(&text, st.cursor) else { return };
+        if c.items.is_empty() || c.start > st.cursor {
+            let _ = write_all(self.output, b"\x07");
+            return;
+        }
+        let typed: String = st.buf[c.start..st.cursor].iter().collect();
+        let replace = |st: &mut State, with: &str| {
+            st.buf.drain(c.start..st.cursor);
+            st.cursor = c.start;
+            for ch in with.chars() {
+                st.buf.insert(st.cursor, ch);
+                st.cursor += 1;
+            }
+        };
+        if c.items.len() == 1 {
+            let only = &c.items[0];
+            replace(st, &format!("{}{}", only.insert, only.suffix));
+            return;
+        }
+        let common = common_prefix(c.items.iter().map(|i| i.insert.as_str()));
+        if common.chars().count() > typed.chars().count() && common.starts_with(typed.as_str()) {
+            replace(st, &common);
+            return;
+        }
+        // No progress: the first Tab rings, the second shows the choices.
+        if !st.tab_listed {
+            st.tab_listed = true;
+            let _ = write_all(self.output, b"\x07");
+            return;
+        }
+        self.list(st, req, &c.items);
+    }
+
+    /// Prints choices below the line, then the prompt again under them.
+    fn list(&mut self, st: &mut State, req: &Request, items: &[Candidate]) {
+        const LIMIT: usize = 300;
+        let width = columns(self.output).max(20);
+        let mut out = String::new();
+        let down = st.end_row.saturating_sub(st.cursor_row);
+        if down > 0 {
+            out.push_str(&format!("\x1b[{}B", down));
+        }
+        out.push_str("\r\n");
+        let shown = &items[..items.len().min(LIMIT)];
+        let dim = req.theme.get(Role::Suggestion);
+        if shown.iter().any(|i| !i.desc.is_empty()) {
+            let colw = shown.iter().map(|i| str_width(&i.display)).max().unwrap_or(0).min(width / 2);
+            for i in shown {
+                let pad = colw.saturating_sub(str_width(&i.display));
+                let room = width.saturating_sub(colw + 3);
+                let desc: String = i.desc.chars().take(room).collect();
+                out.push_str(&format!("{}{}  {}{}\x1b[0m\r\n", i.display, " ".repeat(pad), dim, desc));
+            }
+        } else {
+            let colw = shown.iter().map(|i| str_width(&i.display)).max().unwrap_or(0) + 2;
+            let cols = (width / colw).max(1);
+            let rows = shown.len().div_ceil(cols);
+            for r in 0..rows {
+                for col in 0..cols {
+                    // Column-major, like ls: read down, then across.
+                    if let Some(i) = shown.get(col * rows + r) {
+                        let pad = if col + 1 < cols { colw - str_width(&i.display) } else { 0 };
+                        out.push_str(&i.display);
+                        out.push_str(&" ".repeat(pad));
+                    }
+                }
+                out.push_str("\r\n");
+            }
+        }
+        if items.len() > LIMIT {
+            out.push_str(&format!("{}... and {} more\x1b[0m\r\n", dim, items.len() - LIMIT));
+        }
+        let _ = write_all(self.output, out.as_bytes());
+        st.cursor_row = 0;
+        st.head_rows = 0;
+        st.tab_listed = false;
+    }
+
     /// `accepted` lines get the transient prompt, so the scrollback keeps
     /// commands without the full prompt around them.
     fn finish(&mut self, st: &mut State, req: &Request, after: &str, accepted: bool) {
@@ -481,6 +596,7 @@ impl Editor {
             out.push_str(&format!("\x1b[{}C", ccol));
         }
         st.cursor_row = crow;
+        st.end_row = row;
         let _ = write_all(self.output, out.as_bytes());
     }
 }
@@ -515,6 +631,16 @@ fn history_step(st: &mut State, history: &[String], dir: isize) {
             return;
         }
     }
+}
+
+fn common_prefix<'a>(mut items: impl Iterator<Item = &'a str>) -> String {
+    let Some(first) = items.next() else { return String::new() };
+    let mut prefix: Vec<char> = first.chars().collect();
+    for s in items {
+        let n = prefix.iter().zip(s.chars()).take_while(|(a, b)| **a == *b).count();
+        prefix.truncate(n);
+    }
+    prefix.into_iter().collect()
 }
 
 fn is_word(c: char) -> bool {
