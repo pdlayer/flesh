@@ -35,6 +35,9 @@ pub enum AndOrOp {
 pub struct Pipeline {
     pub negated: bool,
     pub commands: Vec<Command>,
+    /// For each pipe between `commands[i]` and `commands[i + 1]`, true for
+    /// `|&` (pipe both stdout and stderr, bash) and false for `|`.
+    pub pipe_stderr: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +244,8 @@ pub enum ParamOp {
     Replace { mode: ReplaceMode, pattern: Word, with: Word },
     /// `${v^}` `${v^^}` `${v,}` `${v,,}` (bash)
     Case { upper: bool, all: bool },
+    /// `${v@Q}` `${v@U}` `${v@u}` `${v@L}` (bash)
+    Transform(char),
     /// `${!a[@]}`: the keys of an array (bash)
     Keys,
 }

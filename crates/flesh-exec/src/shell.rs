@@ -43,12 +43,14 @@ pub enum Array {
 pub struct Options {
     pub allexport: bool,
     pub errexit: bool,
+    pub errtrace: bool,
     pub noglob: bool,
     pub noexec: bool,
     pub nounset: bool,
     pub verbose: bool,
     pub xtrace: bool,
     pub noclobber: bool,
+    pub pipefail: bool,
     /// Job control: each job gets its own process group and the terminal.
     pub monitor: bool,
     /// Colour the command line while typing (interactive only).
@@ -93,12 +95,14 @@ pub struct Options {
 pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("allexport", Some('a')),
     ("errexit", Some('e')),
+    ("errtrace", Some('E')),
     ("noglob", Some('f')),
     ("noexec", Some('n')),
     ("nounset", Some('u')),
     ("verbose", Some('v')),
     ("xtrace", Some('x')),
     ("noclobber", Some('C')),
+    ("pipefail", None),
     ("monitor", Some('m')),
     ("highlight", None),
     ("suggest", None),
@@ -214,12 +218,14 @@ impl Options {
         Some(match name {
             "allexport" => self.allexport,
             "errexit" => self.errexit,
+            "errtrace" => self.errtrace,
             "noglob" => self.noglob,
             "noexec" => self.noexec,
             "nounset" => self.nounset,
             "verbose" => self.verbose,
             "xtrace" => self.xtrace,
             "noclobber" => self.noclobber,
+            "pipefail" => self.pipefail,
             "monitor" => self.monitor,
             "highlight" => self.highlight,
             "suggest" => self.suggest,
@@ -268,12 +274,14 @@ impl Options {
             "ampredir" => &mut self.ampredir,
             "allexport" => &mut self.allexport,
             "errexit" => &mut self.errexit,
+            "errtrace" => &mut self.errtrace,
             "noglob" => &mut self.noglob,
             "noexec" => &mut self.noexec,
             "nounset" => &mut self.nounset,
             "verbose" => &mut self.verbose,
             "xtrace" => &mut self.xtrace,
             "noclobber" => &mut self.noclobber,
+            "pipefail" => &mut self.pipefail,
             "monitor" => &mut self.monitor,
             "highlight" => &mut self.highlight,
             "suggest" => &mut self.suggest,
@@ -406,6 +414,7 @@ pub struct Shell {
     /// Trap actions by signal number; 0 is EXIT. An empty action ignores.
     pub(crate) traps: HashMap<i32, String>,
     pub(crate) in_trap: bool,
+    pub(crate) in_err_trap: bool,
     pub aliases: Rc<HashMap<String, String>>,
     /// getopts position inside a group like `-abc`, and the OPTIND value
     /// it belongs to: if a script resets OPTIND, the position resets too.
@@ -479,6 +488,7 @@ impl Shell {
             current_line: String::new(),
             traps: HashMap::new(),
             in_trap: false,
+            in_err_trap: false,
             aliases: Rc::new(HashMap::new()),
             getopts_pos: 0,
             getopts_optind: String::new(),
@@ -511,9 +521,9 @@ impl Shell {
     /// starts with.
     pub fn init_env(&mut self) {
         for (k, v) in std::env::vars_os() {
-            let k = k.to_string_lossy().into_owned();
+            let k = crate::bytes::decode_os(&k);
             if flesh_syntax::is_name(&k) {
-                self.vars.insert(k, Var { value: v.to_string_lossy().into_owned(), exported: true, ..Default::default() });
+                self.vars.insert(k, Var { value: crate::bytes::decode_os(&v), exported: true, ..Default::default() });
             }
         }
         // IFS is never inherited: a hostile environment could otherwise
@@ -533,7 +543,7 @@ impl Shell {
         self.vars.insert("PPID".into(), Var { value: sys::getppid().to_string(), ..Default::default() });
         // Keep an inherited PWD only if it really names the current
         // directory, so `pwd` keeps the user's symlinked path.
-        let cwd = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
+        let cwd = std::env::current_dir().ok().map(|p| crate::bytes::decode_os(p.as_os_str()));
         let inherited = self.get_var("PWD").filter(|p| p.starts_with('/') && same_file(p, "."));
         let pwd = inherited.or(cwd).unwrap_or_default();
         let exported = self.vars.get("PWD").map(|v| v.exported).unwrap_or(false);
@@ -1023,13 +1033,24 @@ impl Shell {
 
     // ---- output ----
 
+    /// True when the active `LC_CTYPE` locale is the single-byte `C` or
+    /// `POSIX` locale (checking `LC_ALL`, then `LC_CTYPE`, then `LANG`).
+    pub fn is_c_locale(&self) -> bool {
+        let loc = self
+            .get_var("LC_ALL")
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.get_var("LC_CTYPE").filter(|v| !v.is_empty()))
+            .or_else(|| self.get_var("LANG").filter(|v| !v.is_empty()));
+        matches!(loc.as_deref(), Some("C" | "POSIX"))
+    }
+
     pub fn out(&self, s: &str) -> bool {
-        sys::write_all(1, s.as_bytes()).is_ok()
+        sys::write_all(1, &crate::bytes::encode(s)).is_ok()
     }
 
     pub fn error(&self, msg: &str) {
         let line = if self.report_lines && self.lineno > 0 { format!("line {}: ", self.lineno) } else { String::new() };
-        let _ = sys::write_all(2, format!("flesh: {}{}\n", line, msg).as_bytes());
+        let _ = sys::write_all(2, &crate::bytes::encode(&format!("flesh: {}{}\n", line, msg)));
     }
 
     // ---- running source text ----

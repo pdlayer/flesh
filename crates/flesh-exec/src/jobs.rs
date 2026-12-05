@@ -165,17 +165,24 @@ impl Shell {
 
     /// Waits for a job in the foreground. A job stopped with Ctrl+Z goes
     /// into the job table; the result is then 128 + SIGTSTP.
-    pub fn wait_foreground(&mut self, mut job: Job) -> i32 {
+    pub fn wait_foreground(&mut self, job: Job) -> i32 {
+        self.wait_foreground_pipeline(job).0
+    }
+
+    /// Waits for a foreground job and returns `(last_status, all_statuses)`.
+    pub fn wait_foreground_pipeline(&mut self, mut job: Job) -> (i32, Vec<i32>) {
         if !self.job_control() {
             let mut st = 0;
+            let mut statuses = Vec::with_capacity(job.procs.len());
             for p in &mut job.procs {
                 st = match p.status {
                     Some(s) => s,
                     None => sys::wait_pid(p.pid),
                 };
                 p.status = Some(st);
+                statuses.push(st);
             }
-            return st;
+            return (st, statuses);
         }
         sys::tcsetpgrp(self.tty_fd, job.pgid);
         let mut stop_sig = libc::SIGTSTP;
@@ -208,16 +215,19 @@ impl Shell {
                 }
                 let line = format!("\n[{}]+  Stopped                 {}\n", job.id, job.desc);
                 let _ = sys::write_all(2, line.as_bytes());
+                let st = 128 + stop_sig;
+                let statuses = job.procs.iter().map(|p| p.status.unwrap_or(st)).collect();
                 self.jobs.push(job);
-                128 + stop_sig
+                (st, statuses)
             }
             JobState::Done(st) => {
                 if st == 128 + libc::SIGINT {
                     let _ = sys::write_all(2, b"\n");
                 }
-                st
+                let statuses = job.procs.iter().map(|p| p.status.unwrap_or(0)).collect();
+                (st, statuses)
             }
-            JobState::Running => 0,
+            JobState::Running => (0, Vec::new()),
         }
     }
 

@@ -62,9 +62,9 @@ pub fn cd(sh: &mut Shell, args: &[String]) -> i32 {
     for (cand, from_cdpath) in candidates {
         let logical = if cand.starts_with('/') { normalize(&cand) } else { normalize(&format!("{}/{}", pwd, cand)) };
         let dest = if physical { cand.clone() } else { logical.clone() };
-        if std::env::set_current_dir(&dest).is_ok() {
+        if std::env::set_current_dir(flesh_exec::bytes::to_path_buf(&dest)).is_ok() {
             let new_pwd = if physical {
-                std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or(logical)
+                std::env::current_dir().map(|p| flesh_exec::bytes::decode_os(p.as_os_str())).unwrap_or(logical)
             } else {
                 logical
             };
@@ -76,7 +76,7 @@ pub fn cd(sh: &mut Shell, args: &[String]) -> i32 {
             return 0;
         }
     }
-    let err = std::env::set_current_dir(&target).unwrap_err();
+    let err = std::env::set_current_dir(flesh_exec::bytes::to_path_buf(&target)).unwrap_err();
     sh.error(&format!("cd: {}: {}", target, err.raw_os_error().map(|_| sys::strerror(&err)).unwrap_or_else(|| err.to_string())));
     1
 }
@@ -87,7 +87,7 @@ pub fn pwd(sh: &mut Shell, args: &[String]) -> i32 {
     let path = match (physical, logical) {
         (false, Some(p)) => p,
         _ => match std::env::current_dir() {
-            Ok(p) => p.to_string_lossy().into_owned(),
+            Ok(p) => flesh_exec::bytes::decode_os(p.as_os_str()),
             Err(e) => {
                 sh.error(&format!("pwd: {}", e));
                 return 1;

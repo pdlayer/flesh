@@ -1,4 +1,4 @@
-use flesh_exec::{parse_number, sys, Shell};
+use flesh_exec::{bytes, parse_number, sys, Shell};
 
 use crate::usage;
 
@@ -6,25 +6,38 @@ use crate::usage;
 /// all further output.
 fn unescape_into(s: &str, out: &mut String, octal_needs_zero: bool) -> bool {
     let c: Vec<char> = s.chars().collect();
+    let mut raw: Vec<u8> = Vec::new();
     let mut i = 0;
+    let mut stop = false;
+    let push_char = |raw: &mut Vec<u8>, ch: char| {
+        if let Some(b) = bytes::raw_byte(ch) {
+            raw.push(b);
+        } else {
+            let mut buf = [0u8; 4];
+            raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    };
     while i < c.len() {
         if c[i] != '\\' || i + 1 >= c.len() {
-            out.push(c[i]);
+            push_char(&mut raw, c[i]);
             i += 1;
             continue;
         }
         i += 1;
         match c[i] {
-            'a' => out.push('\x07'),
-            'b' => out.push('\x08'),
-            'c' => return false,
-            'e' => out.push('\x1b'),
-            'f' => out.push('\x0c'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\x0b'),
-            '\\' => out.push('\\'),
+            'a' => raw.push(0x07),
+            'b' => raw.push(0x08),
+            'c' => {
+                stop = true;
+                break;
+            }
+            'e' => raw.push(0x1b),
+            'f' => raw.push(0x0c),
+            'n' => raw.push(b'\n'),
+            'r' => raw.push(b'\r'),
+            't' => raw.push(b'\t'),
+            'v' => raw.push(0x0b),
+            '\\' => raw.push(b'\\'),
             d if d.is_digit(8) && (!octal_needs_zero || d == '0') => {
                 // echo uses \0nnn, printf formats use \nnn.
                 let start = if octal_needs_zero { i + 1 } else { i };
@@ -34,18 +47,19 @@ fn unescape_into(s: &str, out: &mut String, octal_needs_zero: bool) -> bool {
                     v = v * 8 + c[j].to_digit(8).unwrap();
                     j += 1;
                 }
-                out.push(char::from_u32(v).unwrap_or('?'));
+                raw.push((v & 0xff) as u8);
                 i = j;
                 continue;
             }
             other => {
-                out.push('\\');
-                out.push(other);
+                raw.push(b'\\');
+                push_char(&mut raw, other);
             }
         }
         i += 1;
     }
-    true
+    out.push_str(&bytes::decode(&raw));
+    !stop
 }
 
 /// XSI echo, like dash: escapes are always interpreted and only `-n` is an
@@ -327,6 +341,19 @@ fn format_int(spec: &str, conv: char, v: i64) -> String {
     }
 }
 
+fn utf8_incomplete_tail(mut rest: &[u8]) -> bool {
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(_) => return false,
+            Err(e) => match e.error_len() {
+                None => return true,
+                Some(len) => rest = &rest[e.valid_up_to() + len..],
+            },
+        }
+    }
+    false
+}
+
 pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
     let mut raw = false;
     let mut names: Vec<String> = Vec::new();
@@ -393,7 +420,16 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
         match sys::read(0, &mut byte) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return 130,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if sh.opts.interactive && !sh.has_trap(libc::SIGINT) && sys::take_sig(libc::SIGINT) {
+                    return 130;
+                }
+                sh.run_pending_traps();
+                if sh.flow != flesh_exec::Flow::Normal {
+                    return sh.status;
+                }
+                continue;
+            }
             Err(_) => break,
         }
         let b = byte[0];
@@ -415,18 +451,24 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
         }
         line.push(b);
         protected.push(false);
-        if max.is_some_and(|m| String::from_utf8_lossy(&line).chars().count() >= m) {
+        if max.is_some_and(|m| {
+            if sh.is_c_locale() {
+                line.len() >= m
+            } else {
+                !utf8_incomplete_tail(&line) && bytes::decode(&line).chars().count() >= m
+            }
+        }) {
             got_newline = true;
             break;
         }
     }
-    let text = String::from_utf8_lossy(&line).into_owned();
+    let text = bytes::decode(&line);
     // Map protection flags from bytes to chars.
     let mut prot_chars = Vec::new();
     let mut bi = 0;
     for ch in text.chars() {
         prot_chars.push(protected.get(bi).copied().unwrap_or(false));
-        bi += ch.len_utf8();
+        bi += if bytes::raw_byte(ch).is_some() { 1 } else { ch.len_utf8() };
     }
     let chars: Vec<char> = text.chars().collect();
     let ifs = sh.ifs();
@@ -549,7 +591,7 @@ pub fn mapfile(sh: &mut Shell, args: &[String]) -> i32 {
         if b == delim {
             let end = if trim { k } else { k + 1 };
             if n >= skip {
-                items.push((None, String::from_utf8_lossy(&data[start..end]).into_owned()));
+                items.push((None, bytes::decode(&data[start..end])));
             }
             n += 1;
             start = k + 1;
@@ -560,7 +602,7 @@ pub fn mapfile(sh: &mut Shell, args: &[String]) -> i32 {
         }
     }
     if start < data.len() && (count == 0 || items.len() < count) && n >= skip {
-        items.push((None, String::from_utf8_lossy(&data[start..]).into_owned()));
+        items.push((None, bytes::decode(&data[start..])));
     }
     let _ = sh.unset_var(&name);
     match sh.set_array(&name, items, false) {

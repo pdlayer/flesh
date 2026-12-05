@@ -4,6 +4,7 @@
 //! so that what the user sees highlighted is exactly what will run.
 
 pub mod ast;
+pub mod bytes;
 mod parser;
 
 pub use parser::{Features, ParseError, Parser, TokenKind};

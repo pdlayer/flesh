@@ -71,7 +71,8 @@ impl Shell {
     }
 
     fn cond_unary(&mut self, op: &str, s: &str) -> Result<bool> {
-        let meta = || std::fs::metadata(s);
+        let path = crate::bytes::to_path_buf(s);
+        let meta = || std::fs::metadata(&path);
         Ok(match op {
             "-n" => !s.is_empty(),
             "-z" => s.is_empty(),
@@ -90,7 +91,7 @@ impl Shell {
             "-c" => meta().map(|m| m.file_type().is_char_device()).unwrap_or(false),
             "-p" => meta().map(|m| m.file_type().is_fifo()).unwrap_or(false),
             "-S" => meta().map(|m| m.file_type().is_socket()).unwrap_or(false),
-            "-h" | "-L" => std::fs::symlink_metadata(s).map(|m| m.file_type().is_symlink()).unwrap_or(false),
+            "-h" | "-L" => std::fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false),
             "-s" => meta().map(|m| m.len() > 0).unwrap_or(false),
             "-g" => meta().map(|m| m.permissions().mode() & 0o2000 != 0).unwrap_or(false),
             "-u" => meta().map(|m| m.permissions().mode() & 0o4000 != 0).unwrap_or(false),
@@ -362,6 +363,59 @@ pub(crate) fn change_case(v: &str, upper: bool, all: bool) -> String {
     match it.next() {
         Some(f) => conv(f) + it.as_str(),
         None => String::new(),
+    }
+}
+
+/// `${v@Q}`, `${v@U}`, `${v@u}`, `${v@L}` (bash).
+pub(crate) fn transform(v: &str, op: char) -> String {
+    match op {
+        'Q' => quote_value(v),
+        'U' => change_case(v, true, true),
+        'u' => change_case(v, true, false),
+        'L' => change_case(v, false, true),
+        _ => v.to_string(),
+    }
+}
+
+/// Quotes a string in bash's `${v@Q}` format: `$'...'` when it contains
+/// ASCII control characters, otherwise `'...'` with `'` escaped as `'\''`.
+pub(crate) fn quote_value(s: &str) -> String {
+    let has_ctrl = s.bytes().any(|b| b < 0x20 || b == 0x7f);
+    if has_ctrl {
+        let mut out = String::with_capacity(s.len() + 3);
+        out.push_str("$'");
+        for c in s.chars() {
+            match c {
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                '\x07' => out.push_str("\\a"),
+                '\x08' => out.push_str("\\b"),
+                '\x1b' => out.push_str("\\E"),
+                '\x0c' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x0b' => out.push_str("\\v"),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\{:03o}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for c in s.chars() {
+            if c == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(c);
+            }
+        }
+        out.push('\'');
+        out
     }
 }
 

@@ -1,6 +1,51 @@
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
 use flesh_exec::Shell;
 
 use crate::usage;
+
+/// Creates a private (`0600`, `O_CREAT|O_EXCL`) temporary file with a
+/// random name and writes `text` into it.
+fn create_fc_temp(text: &str) -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir();
+    let mut seed = [0u8; 8];
+    let mut has_urandom = false;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        has_urandom = f.read_exact(&mut seed).is_ok();
+    }
+    let pid = std::process::id();
+    for attempt in 0u32..32 {
+        let mut rand_bytes = seed;
+        if !has_urandom {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            rand_bytes = (nanos ^ ((pid as u64) << 32) ^ (attempt as u64).wrapping_mul(0x9e3779b97f4a7c15)).to_le_bytes();
+        } else if attempt > 0 {
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let _ = f.read_exact(&mut rand_bytes);
+            }
+        }
+        let hex: String = rand_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        let path = dir.join(format!("flesh-fc-{}-{}", pid, hex));
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(text.as_bytes()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create unique temporary file"))
+}
 
 /// `history` lists earlier commands, `history N` the last N, and
 /// `history -c` clears this shell's view (the shared file is kept, since
@@ -159,12 +204,14 @@ pub fn fc(sh: &mut Shell, args: &[String]) -> i32 {
         .or_else(|| sh.get_var("FCEDIT").filter(|v| !v.is_empty()))
         .or_else(|| sh.get_var("EDITOR").filter(|v| !v.is_empty()))
         .unwrap_or_else(|| "vi".into());
-    let path = std::env::temp_dir().join(format!("flesh-fc-{}-{}", std::process::id(), cmds.len()));
     let text: String = range.iter().map(|&n| format!("{}\n", cmds[n])).collect();
-    if let Err(e) = std::fs::write(&path, text) {
-        sh.error(&format!("fc: {}: {}", path.display(), e));
-        return 1;
-    }
+    let path = match create_fc_temp(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            sh.error(&format!("fc: cannot create temp file: {}", e));
+            return 1;
+        }
+    };
     let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
     let st = sh.run_source(&format!("{} {}", editor, quoted));
     let edited = std::fs::read_to_string(&path);
@@ -183,5 +230,23 @@ pub fn fc(sh: &mut Shell, args: &[String]) -> i32 {
             sh.error(&format!("fc: {}: {}", path.display(), e));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn fc_temp_is_private_and_unique() {
+        let p1 = create_fc_temp("echo one\n").unwrap();
+        let p2 = create_fc_temp("echo two\n").unwrap();
+        assert_ne!(p1, p2);
+        let mode = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "echo one\n");
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
     }
 }

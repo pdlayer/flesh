@@ -757,17 +757,20 @@ impl Parser {
             false
         };
         let mut commands = vec![self.parse_command()?];
+        let mut pipe_stderr = Vec::new();
         loop {
             self.skip_blanks();
             if self.peek() == Some('|') && self.peek_at(1) != Some('|') {
-                self.consume(1, TokenKind::Operator);
+                let both = self.features.ampredir && self.peek_at(1) == Some('&');
+                self.consume(if both { 2 } else { 1 }, TokenKind::Operator);
                 self.skip_space_and_newlines();
+                pipe_stderr.push(both);
                 commands.push(self.parse_command()?);
             } else {
                 break;
             }
         }
-        Ok(Pipeline { negated, commands })
+        Ok(Pipeline { negated, commands, pipe_stderr })
     }
 
     fn parse_command(&mut self) -> Result<Command> {
@@ -800,6 +803,11 @@ impl Parser {
             let redirects = self.parse_redirects()?;
             return Ok(Command::Compound(c, redirects));
         }
+        if self.word_at("function") {
+            if let Some(f) = self.try_parse_function_kw()? {
+                return Ok(f);
+            }
+        }
         let compound = match self.reserved_here() {
             None => return self.parse_simple(),
             Some("{") => {
@@ -817,6 +825,63 @@ impl Parser {
         };
         let redirects = self.parse_redirects()?;
         Ok(Command::Compound(compound, redirects))
+    }
+
+    fn try_parse_function_kw(&mut self) -> Result<Option<Command>> {
+        let start = self.pos;
+        let tok_len = self.tokens.as_ref().map(|t| t.len());
+        let rollback = |p: &mut Self| {
+            p.pos = start;
+            if let (Some(t), Some(n)) = (p.tokens.as_mut(), tok_len) {
+                t.truncate(n);
+            }
+        };
+        self.consume(8, TokenKind::Keyword);
+        self.skip_blanks();
+        let name_start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let name: String = self.s[name_start..self.pos].iter().collect();
+        if !is_name(&name) || !self.peek().map_or(true, |c| matches!(c, ' ' | '\t' | '\n' | '(' | '{' | ';' | '&' | '|')) {
+            rollback(self);
+            return Ok(None);
+        }
+        self.mark(name_start, self.pos, TokenKind::Command);
+        self.skip_blanks();
+        let mut has_parens = false;
+        if self.peek() == Some('(') {
+            let p_save = self.pos;
+            self.pos += 1;
+            self.skip_blanks();
+            if self.peek() == Some(')') {
+                self.pos += 1;
+                self.mark(p_save, p_save + 1, TokenKind::Operator);
+                self.mark(self.pos - 1, self.pos, TokenKind::Operator);
+                has_parens = true;
+            } else {
+                // Not empty `()` — may be a subshell body `( ... )`.
+                self.pos = p_save;
+            }
+        }
+        self.skip_space_and_newlines();
+        let starts_compound = matches!(self.peek(), Some('('))
+            || (self.features.dbracket && self.word_at("[["))
+            || matches!(self.reserved_here(), Some("{" | "if" | "while" | "until" | "for" | "case"));
+        if !has_parens && !starts_compound {
+            rollback(self);
+            return Ok(None);
+        }
+        let body = self.parse_command()?;
+        if !matches!(body, Command::Compound(..)) {
+            return self.err("function body must be a compound command");
+        }
+        let source: String = self.s[start..self.pos].iter().collect();
+        Ok(Some(Command::FunctionDef(std::rc::Rc::new(FunctionDef { name, body, source }))))
     }
 
     fn parse_redirects(&mut self) -> Result<Vec<Redirect>> {
@@ -1593,6 +1658,18 @@ impl Parser {
                     self.pos += 1;
                     return Ok(mk(ParamOp::Case { upper: c == '^', all }, index));
                 }
+                Some('@') => {
+                    self.pos += 1;
+                    let Some(op @ ('Q' | 'U' | 'u' | 'L')) = self.peek() else {
+                        return self.err("bad substitution");
+                    };
+                    self.pos += 1;
+                    if self.peek() != Some('}') {
+                        return self.err("bad substitution");
+                    }
+                    self.pos += 1;
+                    return Ok(mk(ParamOp::Transform(op), index));
+                }
                 _ => {}
             }
         }
@@ -1833,7 +1910,7 @@ mod tests {
 /// string, as in bash.
 pub fn ansi_c_unescape(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
-    let mut out = String::new();
+    let mut raw: Vec<u8> = Vec::new();
     let mut i = 0;
     let digits = |c: &[char], start: usize, max: usize, radix: u32| -> (u32, usize) {
         let mut v = 0u32;
@@ -1849,61 +1926,85 @@ pub fn ansi_c_unescape(s: &str) -> String {
         }
         (v, n)
     };
+    let push_char = |raw: &mut Vec<u8>, ch: char| {
+        if let Some(b) = crate::bytes::raw_byte(ch) {
+            raw.push(b);
+        } else {
+            let mut buf = [0u8; 4];
+            raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    };
     while i < c.len() {
         if c[i] != '\\' || i + 1 >= c.len() {
-            out.push(c[i]);
+            push_char(&mut raw, c[i]);
             i += 1;
             continue;
         }
         let e = c[i + 1];
         i += 2;
-        let ch: Option<char> = match e {
-            'a' => Some('\x07'),
-            'b' => Some('\x08'),
-            'e' | 'E' => Some('\x1b'),
-            'f' => Some('\x0c'),
-            'n' => Some('\n'),
-            'r' => Some('\r'),
-            't' => Some('\t'),
-            'v' => Some('\x0b'),
-            '\\' | '\'' | '"' | '?' => Some(e),
+        match e {
+            'a' => raw.push(0x07),
+            'b' => raw.push(0x08),
+            'e' | 'E' => raw.push(0x1b),
+            'f' => raw.push(0x0c),
+            'n' => raw.push(b'\n'),
+            'r' => raw.push(b'\r'),
+            't' => raw.push(b'\t'),
+            'v' => raw.push(0x0b),
+            '\\' | '\'' | '"' | '?' => raw.push(e as u8),
             '0'..='7' => {
                 let (v, n) = digits(&c, i - 1, 3, 8);
                 i = i - 1 + n;
-                char::from_u32(v & 0xff)
+                let b = (v & 0xff) as u8;
+                if b == 0 {
+                    break;
+                }
+                raw.push(b);
             }
-            'x' | 'u' | 'U' => {
-                let max = match e {
-                    'x' => 2,
-                    'u' => 4,
-                    _ => 8,
-                };
-                let (v, n) = digits(&c, i, max, 16);
+            'x' => {
+                let (v, n) = digits(&c, i, 2, 16);
                 if n == 0 {
-                    out.push('\\');
-                    out.push(e);
+                    raw.push(b'\\');
+                    raw.push(b'x');
                     continue;
                 }
                 i += n;
-                char::from_u32(v)
+                let b = (v & 0xff) as u8;
+                if b == 0 {
+                    break;
+                }
+                raw.push(b);
+            }
+            'u' | 'U' => {
+                let max = if e == 'u' { 4 } else { 8 };
+                let (v, n) = digits(&c, i, max, 16);
+                if n == 0 {
+                    raw.push(b'\\');
+                    raw.push(e as u8);
+                    continue;
+                }
+                i += n;
+                match char::from_u32(v) {
+                    Some('\0') | None => break,
+                    Some(ch) => push_char(&mut raw, ch),
+                }
             }
             'c' if i < c.len() => {
                 let x = c[i];
                 i += 1;
-                char::from_u32((x.to_ascii_uppercase() as u32) ^ 0x40)
+                let b = ((x.to_ascii_uppercase() as u32) ^ 0x40) as u8;
+                if b == 0 {
+                    break;
+                }
+                raw.push(b);
             }
             _ => {
-                out.push('\\');
-                out.push(e);
-                continue;
+                raw.push(b'\\');
+                push_char(&mut raw, e);
             }
-        };
-        match ch {
-            Some('\0') | None => break,
-            Some(ch) => out.push(ch),
         }
     }
-    out
+    crate::bytes::decode(&raw)
 }
 
 #[cfg(test)]

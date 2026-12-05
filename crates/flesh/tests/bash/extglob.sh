@@ -30,7 +30,7 @@ case ABC in abc) echo ci-wrong;; *) echo ci-off;; esac
 shopt -q extglob && echo q-on
 shopt -q nullglob || echo q-off
 shopt -p extglob nullglob
-shopt extglob dotglob; echo "st=$?"
+out=$(shopt extglob dotglob); st=$?; printf '%s\n' "$out" | tr -s ' \t' ' '; echo "st=$st"
 shopt -s progcomp; echo "compat=$?"
 shopt nosuch 2>/dev/null; echo "bad=$?"
 shopt -s failglob

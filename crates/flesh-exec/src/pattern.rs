@@ -377,11 +377,11 @@ pub fn glob(pat: &str) -> Vec<String> {
 /// directory), depth first in name order; directories only when
 /// `dirs_only`. Symbolic links to directories are not followed, as in bash.
 fn walk(dir: &str, dotglob: bool, dirs_only: bool, out: &mut Vec<String>) {
-    let path = if dir.is_empty() { "." } else { dir };
-    let Ok(rd) = std::fs::read_dir(path) else { return };
+    let path = if dir.is_empty() { std::path::PathBuf::from(".") } else { crate::bytes::to_path_buf(dir) };
+    let Ok(rd) = std::fs::read_dir(&path) else { return };
     let mut names: Vec<(String, bool)> = rd
         .filter_map(|e| e.ok())
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
+        .map(|e| (crate::bytes::decode_os(&e.file_name()), e.file_type().is_ok_and(|t| t.is_dir())))
         .filter(|(n, _)| dotglob || !n.starts_with('.'))
         .collect();
     names.sort();
@@ -435,21 +435,21 @@ pub fn glob_with(pat: &str, opts: GlobOpts) -> Vec<String> {
             if !has_wildcards_with(comp, extglob) {
                 let path = format!("{}{}", base, unescape(comp));
                 if last {
-                    if std::fs::symlink_metadata(&path).is_ok() {
+                    if std::fs::symlink_metadata(crate::bytes::to_path_buf(&path)).is_ok() {
                         next.push(path);
                     }
-                } else if std::path::Path::new(&path).is_dir() {
+                } else if crate::bytes::to_path_buf(&path).is_dir() {
                     next.push(format!("{}/", path));
                 }
                 continue;
             }
-            let dir = if base.is_empty() { "." } else { base.as_str() };
-            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            let dir = if base.is_empty() { std::path::PathBuf::from(".") } else { crate::bytes::to_path_buf(base) };
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             // Hidden files only match a pattern that starts with a literal dot.
             let want_hidden = comp.starts_with('.') || comp.starts_with("\\.");
             let mut names: Vec<String> = rd
                 .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .map(|e| crate::bytes::decode_os(&e.file_name()))
                 .filter(|n| want_hidden || (opts.dotglob && n != "." && n != "..") || !n.starts_with('.'))
                 .filter(|n| matches_with(comp, n, opts.matching))
                 .collect();
@@ -458,7 +458,7 @@ pub fn glob_with(pat: &str, opts: GlobOpts) -> Vec<String> {
                 let path = format!("{}{}", base, n);
                 if last && !dirs_wanted {
                     next.push(path);
-                } else if std::path::Path::new(&path).is_dir() {
+                } else if crate::bytes::to_path_buf(&path).is_dir() {
                     next.push(format!("{}/", path));
                 }
             }

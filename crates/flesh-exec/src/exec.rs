@@ -91,11 +91,30 @@ impl Shell {
         st
     }
 
+    fn set_pipestatus(&mut self, statuses: &[i32]) {
+        if self.opts.arrays {
+            let items = statuses.iter().map(|s| (None, s.to_string())).collect();
+            let _ = self.set_array("PIPESTATUS", items, false);
+        }
+    }
+
     fn run_pipeline(&mut self, pl: &Pipeline) -> i32 {
         if pl.negated {
             self.errexit_off += 1;
         }
-        let mut st = if pl.commands.len() == 1 { self.run_command(&pl.commands[0], false) } else { self.run_multi(&pl.commands) };
+        let mut st = if pl.commands.len() == 1 {
+            let s = self.run_command(&pl.commands[0], false);
+            if matches!(
+                pl.commands[0],
+                Command::Simple(_)
+                    | Command::Compound(CompoundCommand::Subshell(_) | CompoundCommand::Cond(_) | CompoundCommand::Arith(_), _)
+            ) {
+                self.set_pipestatus(&[s]);
+            }
+            s
+        } else {
+            self.run_multi(&pl.commands, &pl.pipe_stderr)
+        };
         if pl.negated {
             self.errexit_off -= 1;
             st = (st == 0) as i32;
@@ -104,7 +123,7 @@ impl Shell {
         st
     }
 
-    fn run_multi(&mut self, cmds: &[Command]) -> i32 {
+    fn run_multi(&mut self, cmds: &[Command], pipe_stderr: &[bool]) -> i32 {
         let n = cmds.len();
         let mut pids = Vec::with_capacity(n);
         let mut pgid = 0;
@@ -121,6 +140,7 @@ impl Shell {
             } else {
                 (None, None)
             };
+            let both = pipe_stderr.get(i).copied().unwrap_or(false);
             match self.spawn(&mut pgid, true) {
                 Ok(0) => {
                     self.enter_child();
@@ -130,6 +150,9 @@ impl Shell {
                     }
                     if let (Some(r), Some(w)) = (r, w) {
                         let _ = sys::dup2(w, 1);
+                        if both {
+                            let _ = sys::dup2(w, 2);
+                        }
                         sys::close(w);
                         sys::close(r);
                     }
@@ -151,7 +174,13 @@ impl Shell {
             sys::close(fd);
         }
         let desc = self.current_line.trim().to_string();
-        let st = self.wait_foreground(crate::Job::new(pgid, &pids, &desc));
+        let (last_st, statuses) = self.wait_foreground_pipeline(crate::Job::new(pgid, &pids, &desc));
+        self.set_pipestatus(&statuses);
+        let st = if self.opts.pipefail {
+            statuses.iter().rev().copied().find(|&s| s != 0).unwrap_or(last_st)
+        } else {
+            last_st
+        };
         self.check_errexit(st);
         st
     }
@@ -176,9 +205,14 @@ impl Shell {
     }
 
     fn check_errexit(&mut self, st: i32) {
-        if st != 0 && self.opts.errexit && self.errexit_off == 0 && self.flow == Flow::Normal {
-            self.flow = Flow::Exit;
-            self.exit_status = st;
+        if st != 0 && self.errexit_off == 0 && self.flow == Flow::Normal {
+            if self.func_depth == 0 || self.opts.errtrace {
+                self.run_err_trap(st);
+            }
+            if self.opts.errexit && self.flow == Flow::Normal {
+                self.flow = Flow::Exit;
+                self.exit_status = st;
+            }
         }
     }
 

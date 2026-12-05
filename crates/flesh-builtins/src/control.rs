@@ -106,8 +106,8 @@ pub fn dot(sh: &mut Shell, args: &[String]) -> i32 {
         sh.error(&format!(".: {}: not found", name));
         return 1;
     };
-    let src = match std::fs::read(&path) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+    let src = match std::fs::read(flesh_exec::bytes::to_path_buf(&path)) {
+        Ok(b) => flesh_exec::bytes::decode(&b),
         Err(e) => {
             sh.error(&format!(".: {}: {}", path, e.kind()));
             return 1;

@@ -352,10 +352,10 @@ your interactive shell.
 | `source` | `source file` as another name for `. file` |
 | `brace` | `{a,b,c}`, `{1..10}`, `{01..10}`, `{a..z}`, `{10..1..2}` |
 | `herestring` | `cmd <<< "text"` |
-| `subst` | `${v:offset:length}`, `${v/pat/rep}`, `${v//pat/rep}`, `${v/#pat/rep}`, `${v/%pat/rep}`, `${v^}`, `${v^^}`, `${v,}`, `${v,,}`, `${!name}`, `${@:2}` |
+| `subst` | `${v:offset:length}`, `${v/pat/rep}`, `${v//pat/rep}`, `${v/#pat/rep}`, `${v/%pat/rep}`, `${v^}`, `${v^^}`, `${v,}`, `${v,,}`, `${v@Q}`/`@U`/`@u`/`@L`, `${!name}`, `${@:2}` |
 | `procsubst` | `<(cmd)` and `>(cmd)` |
 | `arithfor` | `for ((i = 0; i < n; i++))` and `(( expression ))` |
-| `ampredir` | `cmd &> file` and `cmd &>> file` (stdout and stderr together); without it POSIX reads `cmd &>file` as `cmd &` then `>file` |
+| `ampredir` | `cmd &> file`, `cmd &>> file` and `cmd1 \|& cmd2` (stdout and stderr together); without it POSIX reads `cmd &>file` as `cmd &` then `>file` |
 
 ### shopt
 
@@ -418,6 +418,9 @@ script does:
   inside `[...]` is a plain member (`[\]\[a-z]`), as in bash
 - `compgen -W` and `complete -W` expand the word list (quotes, `$var`,
   `"${a[@]}"`, `$(...)`) before splitting it
+- `set -o pipefail` (and `PIPESTATUS` when arrays are on)
+- `function name { ... }` and `function name() { ... }`
+- `trap ... ERR` and `set -E` (`set -o errtrace`)
 
 Arithmetic understands `++`, `--`, `**`, `,`, `base#number` and array
 elements in every mode, since none of them changes a valid POSIX
@@ -440,12 +443,12 @@ Known differences from bash: arrays are not exported to programs (bash
 does not either), and `declare -f` prints a function as it was written
 rather than reformatted.
 
-## Not yet
-
-These are planned and missing today, so scripts that use them will not
-work yet:
-
-- character sets other than UTF-8 and plain ASCII
+Arbitrary non-UTF-8 byte sequences (such as Latin-1 or CP1251 data,
+filenames, arguments and environment variables) are preserved losslessly
+across variables, `read`, `mapfile`, `printf`, command substitutions,
+redirections and globbing. Under `LC_ALL=C` / `LC_CTYPE=C`, `${#v}`,
+`${v:off:len}` and `read -n` operate on bytes rather than UTF-8
+characters.
 
 ## Configuration
 

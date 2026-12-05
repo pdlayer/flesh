@@ -28,7 +28,7 @@ pub fn strerror(e: &io::Error) -> String {
 pub fn cstr(s: &str) -> CString {
     // Interior NULs cannot be passed to the kernel; truncating mirrors what
     // C shells end up doing with such strings.
-    let bytes: Vec<u8> = s.bytes().take_while(|&b| b != 0).collect();
+    let bytes: Vec<u8> = crate::bytes::encode(s).into_iter().take_while(|&b| b != 0).collect();
     CString::new(bytes).unwrap()
 }
 
@@ -218,6 +218,11 @@ pub fn catch_signal(sig: i32) {
 /// Signals received since the last call, in numeric order.
 pub fn take_pending() -> Vec<i32> {
     (1..PENDING.len()).filter(|&s| PENDING[s].swap(false, Ordering::SeqCst)).map(|s| s as i32).collect()
+}
+
+/// Returns true if `sig` is pending, clearing its flag.
+pub fn take_sig(sig: i32) -> bool {
+    PENDING.get(sig as usize).is_some_and(|f| f.swap(false, Ordering::SeqCst))
 }
 
 pub fn ignore_signal(sig: i32) {

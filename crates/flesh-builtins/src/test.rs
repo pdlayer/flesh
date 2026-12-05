@@ -136,7 +136,8 @@ fn access(path: &str, mode: i32) -> bool {
 }
 
 fn unary(op: &str, a: &str) -> Result<bool, String> {
-    let meta = || std::fs::metadata(a);
+    let path = flesh_exec::bytes::to_path_buf(a);
+    let meta = || std::fs::metadata(&path);
     Ok(match op {
         "-n" => !a.is_empty(),
         "-z" => a.is_empty(),
@@ -147,7 +148,7 @@ fn unary(op: &str, a: &str) -> Result<bool, String> {
         "-c" => meta().map(|m| m.file_type().is_char_device()).unwrap_or(false),
         "-p" => meta().map(|m| m.file_type().is_fifo()).unwrap_or(false),
         "-S" => meta().map(|m| m.file_type().is_socket()).unwrap_or(false),
-        "-h" | "-L" => std::fs::symlink_metadata(a).map(|m| m.file_type().is_symlink()).unwrap_or(false),
+        "-h" | "-L" => std::fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false),
         "-s" => meta().map(|m| m.len() > 0).unwrap_or(false),
         "-g" => meta().map(|m| m.permissions().mode() & 0o2000 != 0).unwrap_or(false),
         "-u" => meta().map(|m| m.permissions().mode() & 0o4000 != 0).unwrap_or(false),
@@ -170,7 +171,7 @@ fn int(s: &str) -> Result<i64, String> {
 }
 
 fn binary(a: &str, op: &str, b: &str) -> Result<bool, String> {
-    let mtime = |p: &str| std::fs::metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec()));
+    let mtime = |p: &str| std::fs::metadata(flesh_exec::bytes::to_path_buf(p)).ok().map(|m| (m.mtime(), m.mtime_nsec()));
     Ok(match op {
         "=" => a == b,
         "!=" => a != b,
@@ -192,7 +193,7 @@ fn binary(a: &str, op: &str, b: &str) -> Result<bool, String> {
             (None, Some(_)) => true,
             _ => false,
         },
-        "-ef" => match (std::fs::metadata(a), std::fs::metadata(b)) {
+        "-ef" => match (std::fs::metadata(flesh_exec::bytes::to_path_buf(a)), std::fs::metadata(flesh_exec::bytes::to_path_buf(b))) {
             (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
             _ => false,
         },

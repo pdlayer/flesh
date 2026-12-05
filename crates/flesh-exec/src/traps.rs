@@ -2,18 +2,21 @@
 
 use crate::{sys, Flow, Shell};
 
+/// Pseudo-signal number for `trap ... ERR` (bash).
+pub const TRAP_ERR: i32 = -1;
+
 impl Shell {
     /// None restores the default action, Some("") ignores the signal.
     pub fn set_trap(&mut self, sig: i32, action: Option<String>) {
         match &action {
             None => {
                 self.traps.remove(&sig);
-                if sig != 0 {
+                if sig > 0 {
                     self.default_disposition(sig);
                 }
             }
             Some(a) => {
-                if sig != 0 {
+                if sig > 0 {
                     if a.is_empty() {
                         sys::ignore_signal(sig);
                     } else {
@@ -35,6 +38,10 @@ impl Shell {
             libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU if self.job_control() => sys::ignore_signal(sig),
             _ => sys::default_signal(sig),
         }
+    }
+
+    pub fn has_trap(&self, sig: i32) -> bool {
+        self.traps.get(&sig).is_some_and(|a| !a.is_empty())
     }
 
     pub fn traps_sorted(&self) -> Vec<(i32, String)> {
@@ -79,13 +86,35 @@ impl Shell {
         }
     }
 
+    /// Runs the ERR trap (bash) when a command fails with non-zero status.
+    pub(crate) fn run_err_trap(&mut self, st: i32) {
+        if self.in_err_trap {
+            return;
+        }
+        let Some(action) = self.traps.get(&TRAP_ERR).filter(|a| !a.is_empty()).cloned() else { return };
+        self.in_err_trap = true;
+        self.status = st;
+        self.run_source(&action);
+        self.in_err_trap = false;
+        if self.flow != Flow::Exit {
+            self.status = st;
+        }
+    }
+
     /// A subshell starts with the parent's ignored signals but not its
-    /// trap commands (POSIX 2.12).
+    /// trap commands (POSIX 2.12). With `set -E` (`errtrace`), the ERR
+    /// trap is inherited by subshells as in bash.
     pub(crate) fn reset_traps_for_child(&mut self) {
-        let caught: Vec<i32> = self.traps.iter().filter(|(_, a)| !a.is_empty()).map(|(s, _)| *s).collect();
+        let keep_err = self.opts.errtrace;
+        let caught: Vec<i32> = self
+            .traps
+            .iter()
+            .filter(|(&s, a)| !a.is_empty() && !(keep_err && s == TRAP_ERR))
+            .map(|(s, _)| *s)
+            .collect();
         for sig in caught {
             self.traps.remove(&sig);
-            if sig != 0 {
+            if sig > 0 {
                 sys::default_signal(sig);
             }
         }

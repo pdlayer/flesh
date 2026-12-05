@@ -1,10 +1,12 @@
-use flesh_exec::{sys, Flow, Shell};
+use flesh_exec::{sys, Flow, Shell, TRAP_ERR};
 
 use crate::vars::shell_quote;
 
 fn name_of(sig: i32) -> String {
     if sig == 0 {
         "EXIT".into()
+    } else if sig == TRAP_ERR {
+        "ERR".into()
     } else {
         sys::signal_name(sig).map(String::from).unwrap_or_else(|| sig.to_string())
     }
@@ -14,6 +16,9 @@ fn parse_sig(s: &str) -> Option<i32> {
     if s == "0" || s.eq_ignore_ascii_case("EXIT") {
         return Some(0);
     }
+    if s.eq_ignore_ascii_case("ERR") {
+        return Some(TRAP_ERR);
+    }
     sys::signal_number(s).filter(|&n| n > 0)
 }
 
@@ -22,10 +27,31 @@ pub fn trap(sh: &mut Shell, args: &[String]) -> i32 {
     if rest.first().map(String::as_str) == Some("--") {
         rest = &rest[1..];
     }
-    if rest.is_empty() || rest == ["-p"] {
+    if rest.is_empty() || rest.first().map(String::as_str) == Some("-p") {
+        let filter = if rest.first().map(String::as_str) == Some("-p") { &rest[1..] } else { &[] };
         let mut out = String::new();
-        for (sig, action) in sh.traps_sorted() {
-            out.push_str(&format!("trap -- {} {}\n", shell_quote(&action), name_of(sig)));
+        if filter.is_empty() {
+            for (sig, action) in sh.traps_sorted() {
+                out.push_str(&format!("trap -- {} {}\n", shell_quote(&action), name_of(sig)));
+            }
+        } else {
+            let mut st = 0;
+            let traps = sh.traps_sorted();
+            for s in filter {
+                match parse_sig(s) {
+                    Some(n) => {
+                        if let Some((_, action)) = traps.iter().find(|(sig, _)| *sig == n) {
+                            out.push_str(&format!("trap -- {} {}\n", shell_quote(action), name_of(n)));
+                        }
+                    }
+                    None => {
+                        sh.error(&format!("trap: {}: bad trap", s));
+                        st = 1;
+                    }
+                }
+            }
+            sh.out(&out);
+            return st;
         }
         sh.out(&out);
         return 0;

@@ -106,8 +106,9 @@ fn parse_args(sh: &mut Shell, argv: &[String]) -> Result<Args, String> {
 /// Reads one line from a descriptor without reading past it, so that a
 /// command in the script can consume the input that follows (POSIX
 /// requires this when the script itself comes from standard input).
-fn read_line(fd: i32) -> Result<Option<String>, ()> {
-    let mut line = Vec::new();
+/// Bytes are accumulated into `line` so an `EINTR` never discards a
+/// partially read line.
+fn read_line(fd: i32, line: &mut Vec<u8>) -> Result<Option<String>, ()> {
     let mut b = [0u8; 1];
     loop {
         match sys::read(fd, &mut b) {
@@ -125,7 +126,9 @@ fn read_line(fd: i32) -> Result<Option<String>, ()> {
     if line.is_empty() {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+    let out = flesh_exec::bytes::decode(line);
+    line.clear();
+    Ok(Some(out))
 }
 
 /// Leaving the shell would leave stopped jobs behind, frozen forever.
@@ -141,21 +144,24 @@ fn warn_stopped(sh: &mut Shell, warned: &mut bool) -> bool {
 
 fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
     let mut buf = String::new();
+    let mut partial = Vec::new();
     let mut warned = false;
     loop {
-        if interactive {
+        if interactive && partial.is_empty() {
             sh.notify_jobs();
             let text = prompt::render(sh, if buf.is_empty() { "PS1" } else { "PS2" });
             let _ = sys::write_all(2, text.as_bytes());
         }
-        let line = match read_line(fd) {
+        let line = match read_line(fd, &mut partial) {
             Ok(l) => l,
             Err(()) => {
-                // A signal interrupted the read: Ctrl+C at the prompt throws
-                // away the line being typed; other signals may have traps.
-                if interactive {
+                // Ctrl+C at an interactive prompt (when SIGINT is not trapped)
+                // throws away the line being typed; other signals run their
+                // traps and resume reading without losing buffered bytes.
+                if interactive && !sh.has_trap(libc::SIGINT) && sys::take_sig(libc::SIGINT) {
                     let _ = sys::write_all(2, b"\n");
                     buf.clear();
+                    partial.clear();
                 }
                 sh.run_pending_traps();
                 if sh.flow == Flow::Exit {
@@ -515,7 +521,7 @@ fn run_editor(sh: &mut Shell) {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let argv: Vec<String> = std::env::args_os().map(|a| flesh_exec::bytes::decode_os(&a)).collect();
     let mut sh = Shell::new();
     let invoked = argv.first().cloned().unwrap_or_else(|| "flesh".into());
     let base = invoked.rsplit('/').next().unwrap_or(&invoked).trim_start_matches('-');
@@ -545,8 +551,8 @@ fn main() {
         startup::run(&mut sh, login);
         sh.run_source(&cmd);
     } else if let Some(script) = args.script {
-        let src = match std::fs::read(&script) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        let src = match std::fs::read(flesh_exec::bytes::to_path_buf(&script)) {
+            Ok(b) => flesh_exec::bytes::decode(&b),
             Err(e) => {
                 sh.error(&format!("{}: {}", script, e.raw_os_error().map(|_| sys::strerror(&e)).unwrap_or_else(|| e.to_string())));
                 std::process::exit(127);

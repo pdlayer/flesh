@@ -13,6 +13,8 @@ mod traps;
 pub mod sys;
 
 pub use arith::parse_number;
+pub use flesh_syntax::bytes;
 pub use jobs::{describe_state, Job, JobState, Proc};
 pub use regex::Regex;
 pub use shell::*;
+pub use traps::TRAP_ERR;

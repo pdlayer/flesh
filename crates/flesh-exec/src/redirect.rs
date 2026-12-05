@@ -94,7 +94,7 @@ impl Shell {
                     RedirOp::Append => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
                     RedirOp::Output if self.opts.noclobber => {
                         // Regular files are protected; devices like /dev/null are not.
-                        if std::fs::metadata(&text).map(|m| m.is_file()).unwrap_or(false) {
+                        if std::fs::metadata(crate::bytes::to_path_buf(&text)).map(|m| m.is_file()).unwrap_or(false) {
                             return Err(format!("{}: cannot overwrite existing file", text));
                         }
                         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC
@@ -115,16 +115,17 @@ impl Shell {
 }
 
 fn heredoc_fd(text: &str) -> Result<i32, String> {
+    let raw = crate::bytes::encode(text);
     let (r, w) = sys::pipe().map_err(|e| sys::strerror(&e))?;
-    if text.len() <= PIPE_SAFE {
-        let _ = sys::write_all(w, text.as_bytes());
+    if raw.len() <= PIPE_SAFE {
+        let _ = sys::write_all(w, &raw);
         sys::close(w);
         return Ok(r);
     }
     match sys::fork() {
         Ok(0) => {
             sys::close(r);
-            let _ = sys::write_all(w, text.as_bytes());
+            let _ = sys::write_all(w, &raw);
             sys::exit(0);
         }
         Ok(_) => {

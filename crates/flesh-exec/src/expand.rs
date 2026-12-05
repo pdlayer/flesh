@@ -284,6 +284,7 @@ impl Shell {
                     { let mo = self.opts.match_opts(false); items.iter().map(|v| crate::bash::replace(v, &pat, &w, *mode, mo)).collect() }
                 }
                 ParamOp::Case { upper, all } => items.iter().map(|v| crate::bash::change_case(v, *upper, *all)).collect(),
+                ParamOp::Transform(op) => items.iter().map(|v| crate::bash::transform(v, *op)).collect(),
                 // Default and friends treat the list as one string.
                 _ => {
                     let joined = if items.is_empty() { None } else { Some(items.join(" ")) };
@@ -317,7 +318,8 @@ impl Shell {
             ParamOp::Plain => self.require(&p.name, val.clone())?,
             ParamOp::Length => {
                 let v = self.require(&p.name, val.clone())?;
-                v.chars().count().to_string()
+                let n = if self.is_c_locale() { crate::bytes::encode(&v).len() } else { v.chars().count() };
+                n.to_string()
             }
             ParamOp::Default { null, word } => {
                 if set(*null) {
@@ -376,8 +378,13 @@ impl Shell {
                     Some(l) => Some(self.arith_word(l)?),
                     None => None,
                 };
-                let chars: Vec<char> = v.chars().collect();
-                crate::bash::substring(&chars, off, len).into_iter().collect()
+                if self.is_c_locale() {
+                    let raw = crate::bytes::encode(&v);
+                    crate::bytes::decode(&crate::bash::substring(&raw, off, len))
+                } else {
+                    let chars: Vec<char> = v.chars().collect();
+                    crate::bash::substring(&chars, off, len).into_iter().collect()
+                }
             }
             ParamOp::Replace { mode, pattern, with } => {
                 let v = self.require(&p.name, val.clone())?;
@@ -388,6 +395,14 @@ impl Shell {
             ParamOp::Case { upper, all } => {
                 let v = self.require(&p.name, val.clone())?;
                 crate::bash::change_case(&v, *upper, *all)
+            }
+            ParamOp::Transform(op) => {
+                let v = self.require(&p.name, val.clone())?;
+                if val.is_none() {
+                    String::new()
+                } else {
+                    crate::bash::transform(&v, *op)
+                }
             }
             ParamOp::Keys => String::new(),
         };
@@ -514,7 +529,7 @@ impl Shell {
                 let out = sys::read_to_end(r);
                 sys::close(r);
                 sys::wait_pid(pid);
-                let mut s = String::from_utf8_lossy(&out).into_owned();
+                let mut s = crate::bytes::decode(&out);
                 while s.ends_with('\n') {
                     s.pop();
                 }
@@ -586,7 +601,7 @@ impl Shell {
         let st = sys::wait_pid(pid);
         self.cmdsub_status = Some(st);
         self.status = st;
-        let mut s = String::from_utf8_lossy(&out).into_owned();
+        let mut s = crate::bytes::decode(&out);
         while s.ends_with('\n') {
             s.pop();
         }
