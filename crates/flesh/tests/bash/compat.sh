@@ -36,3 +36,9 @@ if [[ 'x]' =~ [\]] ]]; then echo re-escaped-bracket; fi
 if [[ 'a[' =~ a[\]\[b] ]]; then echo re-escaped-bracket2; fi
 line='  -A, --catenate, --concatenate   append'
 [[ $line =~ ^[[:blank:]]{1,10}(((,[[:blank:]])?(--?([\]\[a-zA-Z0-9?=-]+))(,[[:space:]])?)+).*$ ]] && echo "help [${BASH_REMATCH[1]}]"
+declare -i a=2+3; declare -l b=HeLLo; declare -u c=x; declare -ix d=7; declare -p a b c d
+a+=4; echo $a; b+=WoRLD; echo $b; a=nosuchvar+1; echo $a; declare +i a; a=2+3; echo $a
+declare -l b; declare -u b; b=mix; echo $b; declare -p b
+f() { local -i n=10; n+=5; echo "n=$n"; local -u s; s=abc; echo "$s"; }; f; echo "after [${n-unset}][${s-unset}]"
+declare -i e; e=7/2; echo $e; declare -i g+=3; echo $g
+declare -a arr; declare -u arr; arr=(x y); echo "${arr[@]}"

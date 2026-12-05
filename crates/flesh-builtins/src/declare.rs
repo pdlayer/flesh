@@ -18,8 +18,17 @@ fn describe(sh: &Shell, name: &str) -> Option<String> {
         Some(Array::Assoc(_)) => flags.push('A'),
         None => {}
     }
+    if v.integer {
+        flags.push('i');
+    }
+    if v.lower {
+        flags.push('l');
+    }
     if v.readonly {
         flags.push('r');
+    }
+    if v.upper {
+        flags.push('u');
     }
     if v.exported {
         flags.push('x');
@@ -43,6 +52,7 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
     let (mut indexed, mut assoc, mut readonly, mut export, mut global, mut print, mut funcs) =
         (false, false, false, false, false, false, false);
     let mut func_names_only = false;
+    let (mut attr_i, mut attr_l, mut attr_u): (Option<bool>, Option<bool>, Option<bool>) = (None, None, None);
     let mut names = Vec::new();
     let mut options_done = false;
     for a in &args[1..] {
@@ -51,6 +61,7 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
             continue;
         }
         if !options_done && (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let on = a.starts_with('-');
             for c in a[1..].chars() {
                 match c {
                     'a' => indexed = true,
@@ -64,8 +75,21 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                         funcs = true;
                         func_names_only = true;
                     }
-                    // -i, -l, -u, -n, -t are accepted and ignored for now.
-                    'i' | 'l' | 'u' | 'n' | 't' => {}
+                    'i' => attr_i = Some(on),
+                    'l' => {
+                        attr_l = Some(on);
+                        if on {
+                            attr_u = None;
+                        }
+                    }
+                    'u' => {
+                        attr_u = Some(on);
+                        if on {
+                            attr_l = None;
+                        }
+                    }
+                    // -n and -t are accepted and ignored for now.
+                    'n' | 't' => {}
                     other => return usage(sh, cmd, &format!("-{}: invalid option", other)),
                 }
             }
@@ -144,7 +168,17 @@ fn run(sh: &mut Shell, args: &[String], force_local: bool) -> i32 {
                 continue;
             }
         }
+        if attr_i.is_some() || attr_l.is_some() || attr_u.is_some() {
+            sh.set_attrs(&name, attr_i, attr_l, attr_u);
+        }
         if let Some(v) = value {
+            let v = if spec.contains("+=") && sh.is_integer(&name) {
+                format!("({})+({})", sh.get_var(&name).filter(|x| !x.is_empty()).unwrap_or_else(|| "0".into()), v)
+            } else if spec.contains("+=") {
+                format!("{}{}", sh.get_var(&name).unwrap_or_default(), v)
+            } else {
+                v
+            };
             if let Err(e) = sh.set_var(&name, &v) {
                 sh.error(&format!("{}: {}", cmd, e.0));
                 st = 1;

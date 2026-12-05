@@ -397,6 +397,9 @@ script does:
 - `printf -v name`, `read -a -d -n -p`, `mapfile`/`readarray`,
   `type -t -p -P -a -f`, `declare -F`, `eval -- text`
 - `.` sets `BASH_SOURCE` to the file being read (with arrays on)
+- `declare -i` (assignments are arithmetic, `n+=5` adds), `declare -l`
+  and `-u` (values are lower- or upper-cased), also with `local`, and
+  shown by `declare -p`
 - `$'...'` quoting with C escapes (`\n`, `\t`, `\e`, `\x41`, `\101`,
   `\u00e9`, `\cA`), part of POSIX since 2024
 - `unset` of a variable that is local to a calling function removes that
@@ -425,8 +428,7 @@ or the file named by `$BASH_COMPLETION_PATH`). Put `set +o bashcomp` in
 `~/.fleshrc` to skip it.
 
 Known differences from bash: arrays are not exported to programs (bash
-does not either), `declare -i`, `-l`, `-u` are accepted but have no
-effect yet, and `=~` picks the leftmost match the way most regex engines
+does not either), and `=~` picks the leftmost match the way most regex engines
 do, which in rare cases differs from bash's longest match.
 
 ## Not yet

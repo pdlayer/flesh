@@ -23,6 +23,11 @@ pub struct Var {
     pub readonly: bool,
     /// bash arrays; `value` is unused while this is set.
     pub array: Option<Array>,
+    /// `declare -i`: assigned values are evaluated as arithmetic.
+    pub integer: bool,
+    /// `declare -l` / `declare -u`: assigned values are lower/upper-cased.
+    pub lower: bool,
+    pub upper: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,7 +549,53 @@ impl Shell {
         self.vars.get(name)
     }
 
+    /// What an assignment stores, after the variable's `declare -i/-l/-u`
+    /// attributes have been applied.
+    fn transform_value(&mut self, name: &str, value: &str) -> Result<String, VarError> {
+        let Some(v) = self.vars.get(name) else { return Ok(value.to_string()) };
+        let (integer, lower, upper) = (v.integer, v.lower, v.upper);
+        let mut out = value.to_string();
+        if integer {
+            out = crate::arith::eval(self, value).map_err(|e| VarError(format!("{}: {}", value, e)))?.to_string();
+        }
+        if lower {
+            out = out.to_lowercase();
+        } else if upper {
+            out = out.to_uppercase();
+        }
+        Ok(out)
+    }
+
+    pub fn is_integer(&self, name: &str) -> bool {
+        self.vars.get(name).is_some_and(|v| v.integer)
+    }
+
+    /// Sets or clears `declare -i`, `-l` and `-u`; None leaves one as it is.
+    /// `-l` and `-u` exclude each other, the later one winning.
+    pub fn set_attrs(&mut self, name: &str, integer: Option<bool>, lower: Option<bool>, upper: Option<bool>) {
+        let v = self.vars.entry(name.to_string()).or_default();
+        if let Some(i) = integer {
+            v.integer = i;
+        }
+        if let Some(l) = lower {
+            v.lower = l;
+            if l {
+                v.upper = false;
+            }
+        }
+        if let Some(u) = upper {
+            v.upper = u;
+            if u {
+                v.lower = false;
+            }
+        }
+    }
+
     pub fn set_var(&mut self, name: &str, value: &str) -> Result<(), VarError> {
+        if self.vars.get(name).is_some_and(|v| v.readonly) {
+            return Err(VarError(format!("{}: is read only", name)));
+        }
+        let value = &self.transform_value(name, value)?;
         let allexport = self.opts.allexport;
         let v = self.vars.entry(name.to_string()).or_default();
         if v.readonly {
@@ -643,6 +694,13 @@ impl Shell {
     }
 
     pub fn set_element(&mut self, name: &str, key: &str, value: &str, append: bool) -> Result<(), VarError> {
+        let owned;
+        let value = if self.vars.get(name).is_some_and(|v| v.integer || v.lower || v.upper) {
+            owned = self.transform_value(name, value)?;
+            owned.as_str()
+        } else {
+            value
+        };
         let assoc = self.is_assoc(name);
         self.declare_array(name, assoc)?;
         let v = self.vars.get_mut(name).unwrap();

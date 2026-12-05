@@ -491,7 +491,14 @@ impl Shell {
             let key = if self.is_assoc(&a.name) { text } else { crate::arith::eval(self, &text).map_err(ExpandError)?.to_string() };
             return Ok(self.set_element(&a.name, &key, &value, a.append).map_err(|e| e.0));
         }
-        let value = if a.append { format!("{}{}", self.get_var(&a.name).unwrap_or_default(), value) } else { value };
+        let value = if a.append && self.is_integer(&a.name) {
+            // `n+=5` on an integer adds.
+            format!("({})+({})", self.get_var(&a.name).filter(|v| !v.is_empty()).unwrap_or_else(|| "0".into()), value)
+        } else if a.append {
+            format!("{}{}", self.get_var(&a.name).unwrap_or_default(), value)
+        } else {
+            value
+        };
         if a.append && self.is_array(&a.name) {
             return Ok(self.set_element(&a.name, "0", &value, false).map_err(|e| e.0));
         }
