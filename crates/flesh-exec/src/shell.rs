@@ -76,6 +76,9 @@ pub struct Options {
     pub suggest: bool,
     /// vi key bindings in the line editor (otherwise emacs ones).
     pub vi: bool,
+    /// `set -o autocd` / `shopt -s autocd`: a command name that is a directory
+    /// changes into it as if `cd -- <dir>` had been typed.
+    pub autocd: bool,
     /// Load the bash-completion collection at startup when bash features
     /// are on (interactive shells only).
     pub bashcomp: bool,
@@ -125,6 +128,7 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("suggest", None),
     ("vi", None),
     ("emacs", None),
+    ("autocd", None),
     ("bashcomp", None),
     ("bash", None),
     ("dbracket", None),
@@ -141,12 +145,11 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
 ];
 
 /// Options for `shopt` that change how flesh behaves.
-pub const SHOPT_NAMES: &[&str] = &["dotglob", "extglob", "failglob", "globstar", "nocaseglob", "nocasematch", "nullglob"];
+pub const SHOPT_NAMES: &[&str] = &["autocd", "dotglob", "extglob", "failglob", "globstar", "nocaseglob", "nocasematch", "nullglob"];
 
 /// bash `shopt` options that are accepted without effect, with bash's
 /// default value.
 pub const SHOPT_COMPAT: &[(&str, bool)] = &[
-    ("autocd", false),
     ("cdspell", false),
     ("checkhash", false),
     ("checkjobs", false),
@@ -179,6 +182,7 @@ impl Options {
     /// Value of a `shopt` option; None for names shopt does not know.
     pub fn shopt_get(&self, name: &str) -> Option<bool> {
         Some(match name {
+            "autocd" => self.autocd,
             "extglob" => self.extglob,
             "nullglob" => self.nullglob,
             "failglob" => self.failglob,
@@ -196,6 +200,7 @@ impl Options {
     /// Sets a `shopt` option; false for unknown names.
     pub fn shopt_set(&mut self, name: &str, on: bool) -> bool {
         let slot = match name {
+            "autocd" => &mut self.autocd,
             "extglob" => &mut self.extglob,
             "nullglob" => &mut self.nullglob,
             "failglob" => &mut self.failglob,
@@ -248,6 +253,7 @@ impl Options {
             "suggest" => self.suggest,
             "vi" => self.vi,
             "emacs" => !self.vi,
+            "autocd" => self.autocd,
             "bashcomp" => self.bashcomp,
             "bash" => BASH_FEATURES.iter().all(|f| self.get(f) == Some(true)),
             "dbracket" => self.dbracket,
@@ -303,6 +309,7 @@ impl Options {
             "highlight" => &mut self.highlight,
             "suggest" => &mut self.suggest,
             "vi" => &mut self.vi,
+            "autocd" => &mut self.autocd,
             "bashcomp" => &mut self.bashcomp,
             _ => return false,
         };

@@ -137,3 +137,10 @@ echo "mf_O=${!off_arr[*]}:${off_arr[*]}"
 ua=(10 20 30)
 unset 'ua[1+1]'
 echo "unset_arith=${ua[*]}"
+
+# 22. read -t timeout (0 and fractional seconds)
+read -t 0 <<< "ready"
+echo "read_t0_ready=$?"
+(sleep 0.2) | { read -t 0.05 rt; st=$?; [ "$st" -gt 128 ] && echo "read_timeout=ok" || echo "read_timeout=BAD($st)"; }
+
+

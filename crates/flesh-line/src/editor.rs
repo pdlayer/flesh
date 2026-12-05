@@ -69,9 +69,21 @@ pub struct Editor {
 
 struct Search {
     query: String,
-    /// History index of the current match.
-    found: Option<usize>,
+    /// Deduplicated matching commands, best/newest first.
+    matches: Vec<String>,
+    selected: usize,
     original: Vec<char>,
+    orig_cursor: usize,
+}
+
+struct Menu {
+    start: usize,
+    orig_buf: Vec<char>,
+    orig_cursor: usize,
+    items: Vec<Candidate>,
+    selected: usize,
+    cols: usize,
+    rows: usize,
 }
 
 struct State {
@@ -84,8 +96,8 @@ struct State {
     head_rows: usize,
     /// Last screen row the line occupies, relative to the prompt's last line.
     end_row: usize,
-    /// Tab pressed twice without progress shows the list.
-    tab_listed: bool,
+    /// Interactive Tab completion menu, when open.
+    menu: Option<Menu>,
     prompt: String,
     right: String,
     history_pos: usize,
@@ -133,7 +145,7 @@ impl Editor {
             cursor_row: 0,
             head_rows: 0,
             end_row: 0,
-            tab_listed: false,
+            menu: None,
             prompt: req.prompt.to_string(),
             right: req.right_prompt.to_string(),
             history_pos: req.history.len(),
@@ -191,6 +203,10 @@ impl Editor {
             Some(k) => k,
             None => return None,
         };
+        let key = match self.handle_menu(st, key) {
+            Some(k) => k,
+            None => return None,
+        };
         // A fast typist's Esc followed by a key arrives as one Alt
         // sequence; in vi insert mode that always means "leave insert mode,
         // then this key".
@@ -239,9 +255,6 @@ impl Editor {
                 }
                 _ => {}
             }
-        }
-        if key != Key::Tab {
-            st.tab_listed = false;
         }
         if !matches!(key, Key::Up | Key::Down | Key::Ctrl('p') | Key::Ctrl('n')) {
             st.history_pos = req.history.len();
@@ -339,7 +352,20 @@ impl Editor {
                 }
             }
             Key::Ctrl('r') => {
-                st.search = Some(Search { query: String::new(), found: None, original: st.buf.clone() });
+                let matches = search_history(req.history, "");
+                let orig = st.buf.clone();
+                let orig_cursor = st.cursor;
+                if let Some(first) = matches.first() {
+                    st.buf = first.chars().collect();
+                    st.cursor = st.buf.len();
+                }
+                st.search = Some(Search {
+                    query: String::new(),
+                    matches,
+                    selected: 0,
+                    original: orig,
+                    orig_cursor,
+                });
             }
             Key::Ctrl('l') => {
                 let _ = write_all(self.output, b"\x1b[H\x1b[2J");
@@ -580,53 +606,153 @@ impl Editor {
     /// it ends the search and should also act normally.
     fn handle_search(&mut self, st: &mut State, key: Key, req: &Request) -> Option<Key> {
         let Some(search) = st.search.as_mut() else { return Some(key) };
-        let find = |query: &str, before: usize| -> Option<usize> {
-            if query.is_empty() {
-                return None;
-            }
-            req.history[..before.min(req.history.len())].iter().rposition(|c| c.contains(query))
-        };
+        let mut requery = false;
         match key {
             Key::Char(c) => {
                 search.query.push(c);
-                search.found = find(&search.query, req.history.len());
+                requery = true;
             }
-            Key::Backspace => {
+            Key::Paste(s) => {
+                let clean: String = s.chars().filter(|&c| c != '\n' && c != '\r').collect();
+                search.query.push_str(&clean);
+                requery = true;
+            }
+            Key::Backspace | Key::Ctrl('h') => {
                 search.query.pop();
-                search.found = find(&search.query, req.history.len());
+                requery = true;
             }
-            Key::Ctrl('r') => {
-                let before = search.found.unwrap_or(req.history.len());
-                if let Some(i) = find(&search.query, before) {
-                    search.found = Some(i);
+            Key::Ctrl('u') => {
+                search.query.clear();
+                requery = true;
+            }
+            Key::Ctrl('r') | Key::Down | Key::Ctrl('n') => {
+                if !search.matches.is_empty() {
+                    search.selected = (search.selected + 1) % search.matches.len();
+                }
+            }
+            Key::Up | Key::Ctrl('p') => {
+                if !search.matches.is_empty() {
+                    search.selected = (search.selected + search.matches.len() - 1) % search.matches.len();
                 }
             }
             Key::Ctrl('c') | Key::Ctrl('g') | Key::Esc => {
                 st.buf = search.original.clone();
-                st.cursor = st.buf.len();
+                st.cursor = search.orig_cursor;
+                st.search = None;
+                return None;
+            }
+            Key::Tab | Key::Right | Key::Left | Key::Home | Key::End => {
+                if let Some(cmd) = search.matches.get(search.selected) {
+                    st.buf = cmd.chars().collect();
+                    st.cursor = st.buf.len();
+                } else {
+                    st.buf = search.original.clone();
+                    st.cursor = search.orig_cursor;
+                }
+                st.search = None;
+                return None;
+            }
+            Key::Enter => {
+                if let Some(cmd) = search.matches.get(search.selected) {
+                    st.buf = cmd.chars().collect();
+                    st.cursor = st.buf.len();
+                    st.search = None;
+                    return Some(Key::Enter);
+                }
+                st.buf = search.original.clone();
+                st.cursor = search.orig_cursor;
                 st.search = None;
                 return None;
             }
             other => {
+                if let Some(cmd) = search.matches.get(search.selected) {
+                    st.buf = cmd.chars().collect();
+                    st.cursor = st.buf.len();
+                }
                 st.search = None;
-                st.cursor = st.buf.len();
                 return Some(other);
             }
         }
-        let (buf, cursor) = match search.found {
-            Some(i) => {
-                let cmd = &req.history[i];
-                let at = cmd.find(search.query.as_str()).map_or(0, |b| cmd[..b].chars().count());
-                (cmd.chars().collect(), at)
-            }
-            None => (search.original.clone(), search.original.len()),
-        };
-        st.buf = buf;
-        st.cursor = cursor;
+        if requery {
+            search.matches = search_history(req.history, &search.query);
+            search.selected = 0;
+        }
+        if let Some(cmd) = search.matches.get(search.selected) {
+            st.buf = cmd.chars().collect();
+            st.cursor = st.buf.len();
+        } else {
+            st.buf = search.original.clone();
+            st.cursor = search.orig_cursor;
+        }
         None
     }
 
-    /// Draws the final state with the cursor at the end and moves on.
+    fn handle_menu(&mut self, st: &mut State, key: Key) -> Option<Key> {
+        let Some(menu) = st.menu.as_mut() else { return Some(key) };
+        let len = menu.items.len();
+        if len == 0 {
+            st.menu = None;
+            return Some(key);
+        }
+        let rows = menu.rows.max(1);
+        match key {
+            Key::Tab | Key::Down | Key::Ctrl('n') => {
+                menu.selected = (menu.selected + 1) % len;
+                apply_menu_selection(st);
+                None
+            }
+            Key::BackTab | Key::Up | Key::Ctrl('p') => {
+                menu.selected = (menu.selected + len - 1) % len;
+                apply_menu_selection(st);
+                None
+            }
+            Key::Right | Key::Ctrl('f') => {
+                if menu.cols > 1 {
+                    let next = menu.selected + rows;
+                    menu.selected = if next < len { next } else { (menu.selected + 1) % rows.min(len) };
+                } else {
+                    menu.selected = (menu.selected + 1) % len;
+                }
+                apply_menu_selection(st);
+                None
+            }
+            Key::Left | Key::Ctrl('b') => {
+                if menu.cols > 1 {
+                    if menu.selected >= rows {
+                        menu.selected -= rows;
+                    } else {
+                        let row = menu.selected;
+                        let last_col = (len - 1) / rows;
+                        let target = last_col * rows + row;
+                        menu.selected = if target < len { target } else { target.saturating_sub(rows) };
+                    }
+                } else {
+                    menu.selected = (menu.selected + len - 1) % len;
+                }
+                apply_menu_selection(st);
+                None
+            }
+            Key::Enter => {
+                // Accept the highlighted choice and close the menu.
+                st.menu = None;
+                None
+            }
+            Key::Esc | Key::Ctrl('g') => {
+                // Cancel the menu and restore what was typed before Tab.
+                if let Some(m) = st.menu.take() {
+                    st.buf = m.orig_buf;
+                    st.cursor = m.orig_cursor;
+                }
+                None
+            }
+            other => {
+                // Any other key accepts the current choice and runs normally.
+                st.menu = None;
+                Some(other)
+            }
+        }
+    }
+
     fn tab(&mut self, st: &mut State, req: &Request) {
         let Some(f) = req.complete else { return };
         let text: String = st.buf.iter().collect();
@@ -654,58 +780,17 @@ impl Editor {
             replace(st, &common);
             return;
         }
-        // No progress: the first Tab rings, the second shows the choices.
-        if !st.tab_listed {
-            st.tab_listed = true;
-            let _ = write_all(self.output, b"\x07");
-            return;
-        }
-        self.list(st, req, &c.items);
-    }
-
-    /// Prints choices below the line, then the prompt again under them.
-    fn list(&mut self, st: &mut State, req: &Request, items: &[Candidate]) {
-        const LIMIT: usize = 300;
-        let width = columns(self.output).max(20);
-        let mut out = String::new();
-        let down = st.end_row.saturating_sub(st.cursor_row);
-        if down > 0 {
-            out.push_str(&format!("\x1b[{}B", down));
-        }
-        out.push_str("\r\n");
-        let shown = &items[..items.len().min(LIMIT)];
-        let dim = req.theme.get(Role::Suggestion);
-        if shown.iter().any(|i| !i.desc.is_empty()) {
-            let colw = shown.iter().map(|i| str_width(&i.display)).max().unwrap_or(0).min(width / 2);
-            for i in shown {
-                let pad = colw.saturating_sub(str_width(&i.display));
-                let room = width.saturating_sub(colw + 3);
-                let desc: String = i.desc.chars().take(room).collect();
-                out.push_str(&format!("{}{}  {}{}\x1b[0m\r\n", i.display, " ".repeat(pad), dim, desc));
-            }
-        } else {
-            let colw = shown.iter().map(|i| str_width(&i.display)).max().unwrap_or(0) + 2;
-            let cols = (width / colw).max(1);
-            let rows = shown.len().div_ceil(cols);
-            for r in 0..rows {
-                for col in 0..cols {
-                    // Column-major, like ls: read down, then across.
-                    if let Some(i) = shown.get(col * rows + r) {
-                        let pad = if col + 1 < cols { colw - str_width(&i.display) } else { 0 };
-                        out.push_str(&i.display);
-                        out.push_str(&" ".repeat(pad));
-                    }
-                }
-                out.push_str("\r\n");
-            }
-        }
-        if items.len() > LIMIT {
-            out.push_str(&format!("{}... and {} more\x1b[0m\r\n", dim, items.len() - LIMIT));
-        }
-        let _ = write_all(self.output, out.as_bytes());
-        st.cursor_row = 0;
-        st.head_rows = 0;
-        st.tab_listed = false;
+        // Multiple choices with no further common prefix: open interactive menu.
+        st.menu = Some(Menu {
+            start: c.start,
+            orig_buf: st.buf.clone(),
+            orig_cursor: st.cursor,
+            items: c.items,
+            selected: 0,
+            cols: 1,
+            rows: 1,
+        });
+        apply_menu_selection(st);
     }
 
     /// `accepted` lines get the transient prompt, so the scrollback keeps
@@ -713,6 +798,7 @@ impl Editor {
     fn finish(&mut self, st: &mut State, req: &Request, after: &str, accepted: bool) {
         st.cursor = st.buf.len();
         st.search = None;
+        st.menu = None;
         if accepted {
             if let Some(t) = req.transient {
                 st.prompt = t.to_string();
@@ -733,7 +819,7 @@ impl Editor {
         let search_prompt;
         let prompt = match &st.search {
             Some(s) => {
-                let state = if s.found.is_some() || s.query.is_empty() { "search" } else { "no match" };
+                let state = if !s.matches.is_empty() || s.query.is_empty() { "search" } else { "no match" };
                 search_prompt = format!("({}) `{}`: ", state, s.query);
                 search_prompt.as_str()
             }
@@ -744,7 +830,7 @@ impl Editor {
         let cw = str_width(req.continuation);
         let text: String = st.buf.iter().collect();
         st.suggestion = match req.suggest {
-            Some(f) if st.search.is_none() && st.cursor == st.buf.len() && !text.trim().is_empty() && !text.contains('\n') => {
+            Some(f) if st.search.is_none() && st.menu.is_none() && st.cursor == st.buf.len() && !text.trim().is_empty() && !text.contains('\n') => {
                 f(&text).and_then(|full| full.strip_prefix(text.as_str()).map(str::to_string)).unwrap_or_default()
             }
             _ => String::new(),
@@ -861,6 +947,14 @@ impl Editor {
         if wrapped {
             out.push('\n');
         }
+        st.end_row = row;
+        if let Some(menu) = st.menu.as_mut() {
+            let menu_rows = render_menu(menu, width, req.theme.get(Role::Suggestion), &mut out);
+            row += menu_rows;
+        } else if let Some(search) = st.search.as_ref() {
+            let search_rows = render_search(search, width, req.theme.get(Role::Suggestion), &mut out);
+            row += search_rows;
+        }
         let (crow, ccol) = cursor_pos;
         if row > crow {
             out.push_str(&format!("\x1b[{}A", row - crow));
@@ -870,7 +964,6 @@ impl Editor {
             out.push_str(&format!("\x1b[{}C", ccol));
         }
         st.cursor_row = crow;
-        st.end_row = row;
         let _ = write_all(self.output, out.as_bytes());
     }
 }
@@ -1028,4 +1121,353 @@ fn move_line(st: &mut State, dir: isize) -> bool {
         st.cursor = (end + 1 + col).min(next_end);
     }
     true
+}
+
+/// Replaces the word being completed with the currently highlighted menu item.
+fn apply_menu_selection(st: &mut State) {
+    let Some(menu) = &st.menu else { return };
+    let Some(item) = menu.items.get(menu.selected) else { return };
+    let start = menu.start.min(st.cursor);
+    let replacement = format!("{}{}", item.insert, item.suffix);
+    st.buf.drain(start..st.cursor);
+    st.cursor = start;
+    for ch in replacement.chars() {
+        st.buf.insert(st.cursor, ch);
+        st.cursor += 1;
+    }
+}
+
+fn truncate_width(s: &str, max_w: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = char_width(c);
+        if w + cw > max_w {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    (out, w)
+}
+
+/// Renders the interactive completion menu below the command line, returning
+/// the exact number of screen rows drawn.
+fn render_menu(menu: &mut Menu, width: usize, dim: &str, out: &mut String) -> usize {
+    const MAX_ROWS: usize = 12;
+    if menu.items.is_empty() {
+        return 0;
+    }
+    let width = width.max(20);
+    let has_desc = menu.items.iter().any(|i| !i.desc.is_empty());
+    let mut drawn = 0;
+
+    if has_desc {
+        menu.cols = 1;
+        menu.rows = menu.items.len();
+        let total = menu.items.len();
+        let vis = total.min(MAX_ROWS);
+        let top = if menu.selected >= vis {
+            (menu.selected + 1 - vis).min(total - vis)
+        } else {
+            0
+        };
+        let colw = menu.items[top..top + vis]
+            .iter()
+            .map(|i| str_width(&i.display))
+            .max()
+            .unwrap_or(0)
+            .min(width / 2);
+        for idx in top..top + vis {
+            let item = &menu.items[idx];
+            out.push_str("\r\n");
+            let (disp, dw) = truncate_width(&item.display, colw);
+            let pad = colw.saturating_sub(dw);
+            let room = width.saturating_sub(colw + 2);
+            let (desc, _) = truncate_width(&item.desc, room);
+            if idx == menu.selected {
+                out.push_str("\x1b[7m");
+                out.push_str(&disp);
+                out.push_str(&" ".repeat(pad));
+                if !desc.is_empty() {
+                    out.push_str("  ");
+                    out.push_str(&desc);
+                }
+                out.push_str("\x1b[0m");
+            } else {
+                out.push_str(&disp);
+                out.push_str(&" ".repeat(pad));
+                if !desc.is_empty() {
+                    out.push_str("  ");
+                    out.push_str(dim);
+                    out.push_str(&desc);
+                    out.push_str("\x1b[0m");
+                }
+            }
+            drawn += 1;
+        }
+        if total > vis {
+            out.push_str(&format!("\r\n{}({}/{})\x1b[0m", dim, menu.selected + 1, total));
+            drawn += 1;
+        }
+    } else {
+        let max_w = menu.items.iter().map(|i| str_width(&i.display)).max().unwrap_or(1);
+        let colw = (max_w + 2).min(width);
+        let cols = (width / colw).max(1);
+        let rows = menu.items.len().div_ceil(cols);
+        menu.cols = cols;
+        menu.rows = rows;
+        let sel_row = menu.selected % rows;
+        let vis = rows.min(MAX_ROWS);
+        let top = if sel_row >= vis {
+            (sel_row + 1 - vis).min(rows - vis)
+        } else {
+            0
+        };
+        for r in top..top + vis {
+            out.push_str("\r\n");
+            for col in 0..cols {
+                let idx = col * rows + r;
+                let Some(item) = menu.items.get(idx) else { continue };
+                let avail = if col + 1 < cols { colw.saturating_sub(2).max(1) } else { width.saturating_sub(col * colw).max(1) };
+                let (disp, dw) = truncate_width(&item.display, avail);
+                if idx == menu.selected {
+                    out.push_str("\x1b[7m");
+                    out.push_str(&disp);
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str(&disp);
+                }
+                if col + 1 < cols {
+                    let pad = colw.saturating_sub(dw);
+                    out.push_str(&" ".repeat(pad));
+                }
+            }
+            drawn += 1;
+        }
+        if rows > vis {
+            out.push_str(&format!("\r\n{}({}/{})\x1b[0m", dim, menu.selected + 1, menu.items.len()));
+            drawn += 1;
+        }
+    }
+    drawn
+}
+
+/// Scores how well `cmd` matches `query` (case-insensitive): exact substring
+/// matches rank above fuzzy subsequence matches; `None` means no match.
+fn fuzzy_score(cmd: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let lc = cmd.to_lowercase();
+    let lq = query.to_lowercase();
+    if let Some(pos) = lc.find(&lq) {
+        let prefix_bonus = if pos == 0 { 500 } else { 0 };
+        let len_penalty = (lc.len().saturating_sub(lq.len())).min(200) as i32;
+        return Some(10_000 + prefix_bonus - (pos.min(500) as i32) - len_penalty);
+    }
+    let qchars: Vec<char> = lq.chars().collect();
+    let mut qi = 0;
+    let mut score: i32 = 1_000;
+    let mut prev_match: Option<usize> = None;
+    let mut prev_char: Option<char> = None;
+    for (ci, c) in lc.chars().enumerate() {
+        if qi < qchars.len() && c == qchars[qi] {
+            if prev_match == Some(ci.saturating_sub(1)) {
+                score += 40;
+            }
+            if ci == 0 || prev_char.is_some_and(|p| matches!(p, ' ' | '/' | '-' | '_' | '.')) {
+                score += 25;
+            }
+            prev_match = Some(ci);
+            qi += 1;
+        }
+        prev_char = Some(c);
+    }
+    if qi == qchars.len() {
+        Some(score - (lc.len().min(300) as i32))
+    } else {
+        None
+    }
+}
+
+/// Deduplicated history entries matching `query`, sorted by best match then
+/// recency (newest first).
+fn search_history(history: &[String], query: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut scored: Vec<(i32, usize, String)> = Vec::new();
+    for (idx, cmd) in history.iter().enumerate().rev() {
+        if !seen.insert(cmd.as_str()) {
+            continue;
+        }
+        if let Some(score) = fuzzy_score(cmd, query) {
+            scored.push((score, idx, cmd.clone()));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    scored.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// Renders the interactive Ctrl+R match list below the command line, returning
+/// the exact number of screen rows drawn.
+fn render_search(search: &Search, width: usize, dim: &str, out: &mut String) -> usize {
+    const MAX_ROWS: usize = 10;
+    if search.matches.is_empty() {
+        return 0;
+    }
+    let width = width.max(20);
+    let total = search.matches.len();
+    let vis = total.min(MAX_ROWS);
+    let top = if search.selected >= vis {
+        (search.selected + 1 - vis).min(total - vis)
+    } else {
+        0
+    };
+    let mut drawn = 0;
+    for idx in top..top + vis {
+        let single_line = search.matches[idx].replace('\n', " ↵ ");
+        let (disp, dw) = truncate_width(&single_line, width.saturating_sub(2));
+        out.push_str("\r\n");
+        if idx == search.selected {
+            let pad = width.saturating_sub(2 + dw);
+            out.push_str("\x1b[7m> ");
+            out.push_str(&disp);
+            out.push_str(&" ".repeat(pad));
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str("  ");
+            out.push_str(&disp);
+        }
+        drawn += 1;
+    }
+    if total > vis {
+        out.push_str(&format!("\r\n{}({}/{})\x1b[0m", dim, search.selected + 1, total));
+        drawn += 1;
+    }
+    drawn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_state(text: &str) -> State {
+        let buf: Vec<char> = text.chars().collect();
+        let cursor = buf.len();
+        State {
+            buf,
+            cursor,
+            cursor_row: 0,
+            head_rows: 0,
+            end_row: 0,
+            menu: None,
+            prompt: "$ ".into(),
+            right: String::new(),
+            history_pos: 0,
+            edited: Vec::new(),
+            prefix: String::new(),
+            suggestion: String::new(),
+            search: None,
+            vi: Vi::default(),
+        }
+    }
+
+    #[test]
+    fn menu_navigation_and_cancel() {
+        let mut ed = Editor::new(-1, -1);
+        let mut st = mk_state("git ");
+        let items = vec![
+            Candidate { insert: "add".into(), display: "add".into(), desc: String::new(), suffix: " ".into() },
+            Candidate { insert: "branch".into(), display: "branch".into(), desc: String::new(), suffix: " ".into() },
+            Candidate { insert: "commit".into(), display: "commit".into(), desc: String::new(), suffix: " ".into() },
+        ];
+        st.menu = Some(Menu {
+            start: 4,
+            orig_buf: st.buf.clone(),
+            orig_cursor: st.cursor,
+            items,
+            selected: 0,
+            cols: 1,
+            rows: 3,
+        });
+        apply_menu_selection(&mut st);
+        assert_eq!(st.buf.iter().collect::<String>(), "git add ");
+
+        assert!(ed.handle_menu(&mut st, Key::Tab).is_none());
+        assert_eq!(st.buf.iter().collect::<String>(), "git branch ");
+
+        assert!(ed.handle_menu(&mut st, Key::BackTab).is_none());
+        assert_eq!(st.buf.iter().collect::<String>(), "git add ");
+
+        // Esc cancels and restores original buffer.
+        assert!(ed.handle_menu(&mut st, Key::Esc).is_none());
+        assert!(st.menu.is_none());
+        assert_eq!(st.buf.iter().collect::<String>(), "git ");
+    }
+
+    #[test]
+    fn menu_renders_highlight_and_scrolls() {
+        let items: Vec<Candidate> = (0..20)
+            .map(|i| Candidate {
+                insert: format!("item{}", i),
+                display: format!("item{}", i),
+                desc: format!("desc {}", i),
+                suffix: String::new(),
+            })
+            .collect();
+        let mut menu = Menu {
+            start: 0,
+            orig_buf: Vec::new(),
+            orig_cursor: 0,
+            items,
+            selected: 15,
+            cols: 1,
+            rows: 20,
+        };
+        let mut out = String::new();
+        let rows = render_menu(&mut menu, 80, "\x1b[90m", &mut out);
+        // 12 visible rows + 1 scroll footer row.
+        assert_eq!(rows, 13);
+        assert!(out.contains("\x1b[7mitem15"));
+        assert!(out.contains("(16/20)"));
+    }
+
+    #[test]
+    fn fuzzy_history_search_ranks_and_dedups() {
+        let history = vec![
+            "git status".into(),
+            "cargo test --release".into(),
+            "git commit -m 'init'".into(),
+            "git status".into(),
+            "echo hello".into(),
+        ];
+        // Empty query returns newest unique commands.
+        let all = search_history(&history, "");
+        assert_eq!(all, ["echo hello", "git status", "git commit -m 'init'", "cargo test --release"]);
+
+        // Substring ranks above fuzzy; fuzzy still matches `gtr` -> `git ...`? No, `ctr` -> `cargo test --release`.
+        let m = search_history(&history, "ctr");
+        assert_eq!(m, ["cargo test --release"]);
+
+        let m2 = search_history(&history, "git");
+        assert_eq!(m2, ["git status", "git commit -m 'init'"]);
+    }
+
+    #[test]
+    fn search_renders_list_and_scrolls() {
+        let matches: Vec<String> = (0..15).map(|i| format!("cmd {}", i)).collect();
+        let s = Search {
+            query: "cmd".into(),
+            matches,
+            selected: 12,
+            original: Vec::new(),
+            orig_cursor: 0,
+        };
+        let mut out = String::new();
+        let rows = render_search(&s, 60, "\x1b[90m", &mut out);
+        // 10 visible rows + 1 scroll footer row.
+        assert_eq!(rows, 11);
+        assert!(out.contains("\x1b[7m> cmd 12"));
+        assert!(out.contains("(13/15)"));
+    }
 }

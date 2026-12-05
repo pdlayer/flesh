@@ -64,3 +64,16 @@ fn bash_scripts_match_bash() {
     }
     assert!(failures.is_empty(), "{} of {} scripts differ:\n\n{}", failures.len(), scripts.len(), failures.join("\n"));
 }
+
+#[test]
+fn autocd_changes_directory() {
+    let flesh = env!("CARGO_BIN_EXE_flesh");
+    for opt in ["set -o autocd", "shopt -s autocd"] {
+        let out = Command::new(flesh)
+            .args(["-c", &format!("{}; /tmp; pwd", opt)])
+            .output()
+            .expect("run flesh");
+        assert!(out.status.success(), "{opt} failed");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/tmp");
+    }
+}

@@ -368,17 +368,29 @@ fn utf8_incomplete_tail(mut rest: &[u8]) -> bool {
     false
 }
 
+struct TermiosGuard(i32, Option<libc::termios>);
+
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        if let Some(ref t) = self.1 {
+            sys::tcsetattr(self.0, t);
+        }
+    }
+}
+
 pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
     let mut raw = false;
+    let mut silent = false;
     let mut names: Vec<String> = Vec::new();
-    // bash options: -d delimiter, -a array, -p prompt, -n/-N count, -u fd;
-    // -s and -t are accepted.
+    // bash options: -d delimiter, -a array, -p prompt, -n/-N count, -u fd,
+    // -s silent (no echo on tty), -t timeout in seconds.
     let mut delim = b'\n';
     let mut array: Option<String> = None;
     let mut max: Option<usize> = None;
     let mut ignore_delim = false;
     let mut fd: i32 = 0;
     let mut prompt_text: Option<String> = None;
+    let mut timeout: Option<std::time::Duration> = None;
     let mut i = 1;
     while let Some(a) = args.get(i) {
         if !names.is_empty() || !a.starts_with('-') || a.len() == 1 {
@@ -394,7 +406,7 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
         for (k, c) in flags.iter().enumerate() {
             match c {
                 'r' => raw = true,
-                's' => {}
+                's' => silent = true,
                 'd' | 'a' | 'p' | 'n' | 'N' | 't' | 'u' => {
                     let rest: String = flags[k + 1..].iter().collect();
                     let val = if !rest.is_empty() || (*c == 'd' && k + 1 < flags.len()) {
@@ -418,6 +430,12 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
                             max = val.parse().ok();
                             ignore_delim = true;
                         }
+                        't' => match val.parse::<f64>() {
+                            Ok(secs) if secs.is_finite() && secs >= 0.0 => {
+                                timeout = Some(std::time::Duration::from_secs_f64(secs));
+                            }
+                            _ => return usage(sh, "read", &format!("{}: invalid timeout specification", val)),
+                        },
                         'u' => match val.parse::<i32>() {
                             Ok(n) if n >= 0 => fd = n,
                             _ => return usage(sh, "read", &format!("{}: invalid file descriptor", val)),
@@ -439,18 +457,62 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
     if names.is_empty() && array.is_none() {
         names.push("REPLY".into());
     }
+    if timeout == Some(std::time::Duration::ZERO) {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+        return if r > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 { 0 } else { 1 };
+    }
     if max == Some(0) {
         return 0;
     }
+    let _termios_guard = if silent && sys::isatty(fd) {
+        let saved = sys::tcgetattr(fd);
+        if let Some(mut t) = saved {
+            t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+            sys::tcsetattr(fd, &t);
+        }
+        TermiosGuard(fd, saved)
+    } else {
+        TermiosGuard(fd, None)
+    };
+    let deadline = timeout.map(|d| std::time::Instant::now() + d);
     // One byte at a time: whatever follows the line belongs to the next
     // command reading the same input, e.g. the rest of a script on stdin.
     let mut line: Vec<u8> = Vec::new();
     // Tracks which bytes came from a backslash escape: they must not split.
     let mut protected: Vec<bool> = Vec::new();
     let mut got_newline = false;
+    let mut timed_out = false;
     let mut byte = [0u8; 1];
     let mut escape = false;
     loop {
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let ms = rem.as_millis().min(i32::MAX as u128).max(1) as i32;
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if r == 0 {
+                timed_out = true;
+                break;
+            }
+            if r < 0 {
+                if sys::errno() == libc::EINTR {
+                    if sh.opts.interactive && !sh.has_trap(libc::SIGINT) && sys::take_sig(libc::SIGINT) {
+                        return 130;
+                    }
+                    sh.run_pending_traps();
+                    if sh.flow != flesh_exec::Flow::Normal {
+                        return sh.status;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
         match sys::read(fd, &mut byte) {
             Ok(0) => break,
             Ok(_) => {}
@@ -538,7 +600,7 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
             sh.error(&format!("read: {}", e.0));
             return 2;
         }
-        return if got_newline { 0 } else { 1 };
+        return if timed_out { 142 } else if got_newline { 0 } else { 1 };
     }
     for n in 0..names.len() {
         if n == names.len() - 1 {
@@ -583,7 +645,9 @@ pub fn read(sh: &mut Shell, args: &[String]) -> i32 {
             return 2;
         }
     }
-    if got_newline {
+    if timed_out {
+        142
+    } else if got_newline {
         0
     } else {
         1

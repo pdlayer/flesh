@@ -10,14 +10,14 @@ flesh aims to be two things at once:
   from your history, completions and a configurable prompt, without plugins
   or frameworks.
 
-> Status: **0.1 / early**. flesh runs scripts and interactive sessions
+> Status: **1.0**. flesh runs scripts and interactive sessions
 > with its own line editor, syntax highlighting, shared history with
 > suggestions, a segment prompt, Tab completion and job control. See
 > [What works today](#what-works-today).
 
 ## Install
 
-You need Rust 1.80 or newer.
+You need Rust 1.100 or newer.
 
 ```sh
 git clone https://github.com/pdlayer/flesh
@@ -99,7 +99,7 @@ flesh has its own line editor with the usual readline keys:
 | `Ctrl+T` | swap two characters |
 | `Up` `Down` / `Ctrl+P` `Ctrl+N` | previous / next command from history |
 | `Ctrl+R` | search history |
-| `Tab` | complete; press twice to list the choices |
+| `Tab` | complete; opens an interactive menu when several choices match |
 | `Ctrl+L` | clear the screen |
 | `Ctrl+C` | drop the line |
 | `Alt+Enter` | new line without running |
@@ -141,9 +141,11 @@ their next prompt.
 - `Up` / `Down` walk through earlier commands. If you typed something
   first, only commands starting with it are shown: type `git` and press
   `Up` to go straight to your git commands.
-- `Ctrl+R` searches: type part of a command, `Ctrl+R` again for older
-  matches, `Enter` to run it, any arrow key to edit it, `Ctrl+G` or `Esc`
-  to cancel.
+- `Ctrl+R` opens an interactive fuzzy history search below the line:
+  type any substring or fuzzy sequence to filter unique commands, move
+  through matches with `Up` / `Down` / `Ctrl+R`, press `Enter` to run
+  the highlighted command, `Tab` or an arrow key to insert it for
+  editing, or `Esc` / `Ctrl+G` to cancel.
 - Start a command with a space to keep it out of history, for example
   when it contains a password.
 - `history` lists saved commands, `history 20` the last twenty.
@@ -184,7 +186,9 @@ to inspect another file: `flesh --dump-history /path/to/history`.
   command again
 
 If there is one match it is inserted; if several share a beginning, that
-part is inserted; press `Tab` again to see them all.
+part is inserted; otherwise an interactive menu opens below the line
+where you can pick a match with `Tab`, `Shift+Tab` or the arrow keys,
+confirm with `Enter`, or cancel with `Esc`.
 
 #### Your own completions
 
@@ -378,6 +382,7 @@ shopt -p                     # print the settings as shopt commands
 | `nocaseglob` | wildcards ignore case |
 | `nocasematch` | `case` and `[[ == ]]` ignore case |
 | `globstar` | `**` matches files and directories at any depth: `**/*.rs`, `src/**` |
+| `autocd` | typing a directory name alone changes into it (`cd -- dir`); also available as `set -o autocd` |
 
 Other bash option names (`checkwinsize`, `histappend`, `progcomp` and
 the like) are accepted and remembered so bash startup files and
@@ -395,7 +400,7 @@ script does:
   `shopt -s extglob`, as in bash
 - `local x=$v`, `declare`, `export` and `readonly` do not split or glob
   the assigned value
-- `printf -v name`, `read -a -d -n -p`, `mapfile`/`readarray`,
+- `printf -v name`, `read -a -d -n -N -p -s -t -u`, `mapfile`/`readarray`,
   `type -t -p -P -a -f`, `declare -F`, `eval -- text`
 - `.` sets `BASH_SOURCE` to the file being read (with arrays on)
 - `declare -i` (assignments are arithmetic, `n+=5` adds), `declare -l`

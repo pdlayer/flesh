@@ -246,6 +246,16 @@ fn is_known_command(sh: &Shell, name: &str) -> bool {
         || sh.builtin(name).is_some()
         || sh.has_function(name)
         || if name.contains('/') { sys::is_executable(name) } else { sh.find_in_path(name).is_some() }
+        || (sh.opts.autocd && {
+            let expanded = if name == "~" {
+                sh.get_var("HOME").unwrap_or_else(|| name.to_string())
+            } else if let Some(rest) = name.strip_prefix("~/") {
+                sh.get_var("HOME").map(|h| format!("{}/{}", h, rest)).unwrap_or_else(|| name.to_string())
+            } else {
+                name.to_string()
+            };
+            flesh_exec::bytes::to_path_buf(&expanded).is_dir()
+        })
 }
 
 /// A syntax error shown with the line it is on and a mark under the

@@ -231,7 +231,7 @@ impl Regex {
             // keeps pathological patterns from running away.
             let mut budget: u32 = 100_000;
             self.m(&self.root, &s, start, nocase, &mut caps, &mut |i, c: &mut Caps| {
-                if best.as_ref().is_none_or(|(e, _)| i > *e) {
+                if best.as_ref().map_or(true, |(e, _)| i > *e) {
                     best = Some((i, c.clone()));
                 }
                 budget -= 1;
@@ -293,7 +293,7 @@ impl Regex {
         // Greedy: try one more repetition first. An iteration that consumes
         // nothing ends the loop once `min` is satisfied, so `(a*)*` terminates
         // while `(a*){2}` still matches `""`.
-        if max.is_none_or(|m| count < m) {
+        if max.map_or(true, |m| count < m) {
             let more = self.m(n, s, i, nocase, caps, &mut |j, caps: &mut Caps| {
                 (j > i || count < min) && self.rep(n, min, max, count + 1, s, j, nocase, caps, k)
             });

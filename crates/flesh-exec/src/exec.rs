@@ -709,6 +709,22 @@ impl Shell {
             return st;
         }
 
+        if self.opts.autocd && words.len() == 1 && assigns.is_empty() && sc.redirects.is_empty() {
+            let is_cmd = if name.contains('/') {
+                sys::is_executable(&name)
+            } else {
+                self.find_in_path(&name).is_some()
+            };
+            if !is_cmd && crate::bytes::to_path_buf(&name).is_dir() {
+                if let Some(cd) = self.builtin("cd") {
+                    let cd_args = ["cd".to_string(), "--".to_string(), name.clone()];
+                    let st = (cd.run)(self, &cd_args);
+                    self.check_errexit(st);
+                    return st;
+                }
+            }
+        }
+
         if in_child {
             self.exec_external(&words, &assigns, &sc.redirects);
         }
