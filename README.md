@@ -10,9 +10,10 @@ flesh aims to be two things at once:
   from your history, completions and a configurable prompt, without plugins
   or frameworks.
 
-> Status: **0.1 / early**. flesh runs scripts and simple interactive
-> sessions. The comfortable parts (line editor, highlighting, suggestions,
-> prompt) are not there yet. See [What works today](#what-works-today).
+> Status: **0.1 / early**. flesh runs scripts and interactive sessions
+> with job control. The comfortable parts (line editor, highlighting,
+> suggestions, prompt) are not there yet. See
+> [What works today](#what-works-today).
 
 ## Install
 
@@ -62,11 +63,28 @@ The POSIX shell language:
 - command substitution `$(...)` and `` `...` ``, arithmetic `$((...))`
 - word splitting with `IFS`, wildcards `* ? [...]`, `~` expansion
 - redirections `< > >> >| <> <& >&`, here-documents `<<` and `<<-`
-- options `set -e -u -x -f -C -a -n -v` and `set -o name`
+- options `set -e -u -x -f -C -a -n -v -m` and `set -o name`
+- `trap` for signals and `EXIT`, `getopts`, aliases
 
-Builtin commands: `:` `.` `[` `break` `cd` `command` `continue` `echo` `eval`
-`exec` `exit` `export` `false` `printf` `pwd` `read` `readonly` `return` `set`
-`shift` `test` `times` `true` `type` `umask` `unset` `wait`.
+Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
+`echo` `eval` `exec` `exit` `export` `false` `fg` `getopts` `jobs` `kill`
+`printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
+`true` `type` `umask` `unalias` `unset` `wait`.
+
+### Jobs
+
+In an interactive shell:
+
+- `Ctrl+Z` stops the running command; `fg` brings it back, `bg` lets it
+  continue in the background
+- `jobs` lists what is running or stopped, `%1`, `%+`, `%-` or `%name`
+  refer to a job in `fg`, `bg`, `kill` and `wait`
+- `command &` prints the job number and pid; flesh tells you when it
+  finishes, right before the next prompt
+- `Ctrl+C` stops only the command in front of you, never the shell or
+  your background jobs
+- if you try to leave with stopped jobs, flesh warns once; `exit` again
+  really leaves
 
 `echo` behaves like dash's: backslash escapes such as `\n` are always
 interpreted and only `-n` is an option. Use `printf` when you need exact
@@ -77,8 +95,6 @@ output.
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- `trap`, `getopts`, `alias`, `jobs`, `fg`, `bg`, `kill` as a builtin
-- job control (Ctrl+Z, moving jobs between foreground and background)
 - the line editor, syntax highlighting, suggestions and completions
 - the configurable prompt and `~/.fleshrc`
 - bash features such as `[[ ]]`, arrays and `local`. They will come as

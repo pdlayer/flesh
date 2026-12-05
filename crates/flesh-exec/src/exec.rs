@@ -5,7 +5,6 @@ use flesh_syntax::ast::*;
 use crate::expand::ExpandError;
 use crate::{pattern, sys, Flow, Shell};
 
-/// Special builtins whose name always wins over functions (POSIX 2.9.1).
 impl Shell {
     pub fn run_program(&mut self, p: &Program) -> i32 {
         for item in &p.items {
@@ -14,6 +13,7 @@ impl Shell {
             } else {
                 self.run_and_or(&item.and_or);
             }
+            self.run_pending_traps();
             if self.flow != Flow::Normal {
                 break;
             }
@@ -22,13 +22,16 @@ impl Shell {
     }
 
     fn run_background(&mut self, ao: &AndOr) {
-        match sys::fork() {
+        let jc = self.job_control();
+        let interactive = self.opts.interactive;
+        let mut pgid = 0;
+        match self.spawn(&mut pgid, false) {
             Ok(0) => {
-                let interactive = self.opts.interactive;
                 self.enter_child();
                 // Without job control a background command must not steal
                 // the terminal's input or be killed by the user's Ctrl+C.
-                if !interactive {
+                // With it, the job's own process group takes care of both.
+                if !jc {
                     sys::ignore_signal(libc::SIGINT);
                     sys::ignore_signal(libc::SIGQUIT);
                     if let Ok(fd) = sys::open("/dev/null", libc::O_RDONLY) {
@@ -40,8 +43,11 @@ impl Shell {
                 self.exit_child();
             }
             Ok(pid) => {
-                self.last_bg = Some(pid);
-                self.bg_pids.push(pid);
+                let desc = self.current_line.trim().trim_end_matches('&').trim_end().to_string();
+                let id = self.add_background_job(crate::Job::new(pgid, &[pid], &desc));
+                if interactive {
+                    let _ = sys::write_all(2, format!("[{}] {}\n", id, pid).as_bytes());
+                }
                 self.status = 0;
             }
             Err(e) => {
@@ -101,6 +107,7 @@ impl Shell {
     fn run_multi(&mut self, cmds: &[Command]) -> i32 {
         let n = cmds.len();
         let mut pids = Vec::with_capacity(n);
+        let mut pgid = 0;
         let mut prev_read: Option<i32> = None;
         for (i, cmd) in cmds.iter().enumerate() {
             let (r, w) = if i < n - 1 {
@@ -114,7 +121,7 @@ impl Shell {
             } else {
                 (None, None)
             };
-            match sys::fork() {
+            match self.spawn(&mut pgid, true) {
                 Ok(0) => {
                     self.enter_child();
                     if let Some(fd) = prev_read {
@@ -143,12 +150,29 @@ impl Shell {
         if let Some(fd) = prev_read {
             sys::close(fd);
         }
-        let mut st = 0;
-        for pid in pids {
-            st = sys::wait_pid(pid);
-        }
+        let desc = self.current_line.trim().to_string();
+        let st = self.wait_foreground(crate::Job::new(pgid, &pids, &desc));
         self.check_errexit(st);
         st
+    }
+
+    /// Forks one process for a foreground command and waits for it.
+    fn fork_foreground(&mut self, child: impl FnOnce(&mut Self) -> !) -> i32 {
+        let mut pgid = 0;
+        match self.spawn(&mut pgid, true) {
+            Ok(0) => {
+                self.enter_child();
+                child(self)
+            }
+            Ok(pid) => {
+                let desc = self.current_line.trim().to_string();
+                self.wait_foreground(crate::Job::new(pgid, &[pid], &desc))
+            }
+            Err(e) => {
+                self.error(&format!("cannot fork: {}", sys::strerror(&e)));
+                2
+            }
+        }
     }
 
     fn check_errexit(&mut self, st: i32) {
@@ -192,22 +216,12 @@ impl Shell {
                 if in_child {
                     return self.run_program(p);
                 }
-                match sys::fork() {
-                    Ok(0) => {
-                        self.enter_child();
-                        self.run_program(p);
-                        self.exit_child();
-                    }
-                    Ok(pid) => {
-                        let st = sys::wait_pid(pid);
-                        self.check_errexit(st);
-                        st
-                    }
-                    Err(e) => {
-                        self.error(&format!("cannot fork: {}", sys::strerror(&e)));
-                        2
-                    }
-                }
+                let st = self.fork_foreground(|sh| {
+                    sh.run_program(p);
+                    sh.exit_child()
+                });
+                self.check_errexit(st);
+                st
             }
             CompoundCommand::If { branches, otherwise } => {
                 for (cond, body) in branches {
@@ -447,17 +461,7 @@ impl Shell {
         if in_child {
             self.exec_external(&words, &assigns, &sc.redirects);
         }
-        let st = match sys::fork() {
-            Ok(0) => {
-                self.enter_child();
-                self.exec_external(&words, &assigns, &sc.redirects);
-            }
-            Ok(pid) => sys::wait_pid(pid),
-            Err(e) => {
-                self.error(&format!("cannot fork: {}", sys::strerror(&e)));
-                2
-            }
-        };
+        let st = self.fork_foreground(|sh| sh.exec_external(&words, &assigns, &sc.redirects));
         self.check_errexit(st);
         st
     }
@@ -546,17 +550,7 @@ impl Shell {
         if let Some(b) = self.builtin(&words[0]) {
             return (b.run)(self, words);
         }
-        match sys::fork() {
-            Ok(0) => {
-                self.enter_child();
-                self.exec_external(words, &[], &[]);
-            }
-            Ok(pid) => sys::wait_pid(pid),
-            Err(e) => {
-                self.error(&format!("cannot fork: {}", sys::strerror(&e)));
-                2
-            }
-        }
+        self.fork_foreground(|sh| sh.exec_external(words, &[], &[]))
     }
 }
 

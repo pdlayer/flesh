@@ -33,6 +33,8 @@ pub struct Options {
     pub verbose: bool,
     pub xtrace: bool,
     pub noclobber: bool,
+    /// Job control: each job gets its own process group and the terminal.
+    pub monitor: bool,
     pub interactive: bool,
     /// Started as `sh` or with `--posix`: no flesh extensions.
     pub posix: bool,
@@ -48,6 +50,7 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("verbose", Some('v')),
     ("xtrace", Some('x')),
     ("noclobber", Some('C')),
+    ("monitor", Some('m')),
 ];
 
 impl Options {
@@ -61,6 +64,7 @@ impl Options {
             "verbose" => self.verbose,
             "xtrace" => self.xtrace,
             "noclobber" => self.noclobber,
+            "monitor" => self.monitor,
             _ => return None,
         })
     }
@@ -75,6 +79,7 @@ impl Options {
             "verbose" => &mut self.verbose,
             "xtrace" => &mut self.xtrace,
             "noclobber" => &mut self.noclobber,
+            "monitor" => &mut self.monitor,
             _ => return false,
         };
         *slot = on;
@@ -127,8 +132,21 @@ pub struct Shell {
     pub flow: Flow,
     pub exit_status: i32,
     pub last_bg: Option<i32>,
-    pub(crate) bg_pids: Vec<i32>,
-    pub(crate) bg_done: HashMap<i32, i32>,
+    pub jobs: Vec<crate::Job>,
+    /// Private copy of the controlling terminal, -1 without job control.
+    pub tty_fd: i32,
+    pub shell_pgid: i32,
+    pub(crate) termios: Option<libc::termios>,
+    /// Text of the command line being run, used to describe jobs.
+    pub current_line: String,
+    /// Trap actions by signal number; 0 is EXIT. An empty action ignores.
+    pub(crate) traps: HashMap<i32, String>,
+    pub(crate) in_trap: bool,
+    pub aliases: Rc<HashMap<String, String>>,
+    /// getopts position inside a group like `-abc`, and the OPTIND value
+    /// it belongs to: if a script resets OPTIND, the position resets too.
+    pub getopts_pos: usize,
+    pub getopts_optind: String,
     pub(crate) functions: HashMap<String, Rc<FunctionDef>>,
     builtins: HashMap<String, Builtin>,
     pub loop_depth: u32,
@@ -157,8 +175,16 @@ impl Shell {
             flow: Flow::Normal,
             exit_status: 0,
             last_bg: None,
-            bg_pids: Vec::new(),
-            bg_done: HashMap::new(),
+            jobs: Vec::new(),
+            tty_fd: -1,
+            shell_pgid: 0,
+            termios: None,
+            current_line: String::new(),
+            traps: HashMap::new(),
+            in_trap: false,
+            aliases: Rc::new(HashMap::new()),
+            getopts_pos: 0,
+            getopts_optind: String::new(),
             functions: HashMap::new(),
             builtins: HashMap::new(),
             loop_depth: 0,
@@ -317,6 +343,8 @@ impl Shell {
     pub fn run_source(&mut self, src: &str) -> i32 {
         let mut p = Parser::new(src);
         loop {
+            // Aliases defined by one command apply from the next one on.
+            p.set_aliases(Rc::clone(&self.aliases));
             match p.next_command() {
                 Ok(Some(prog)) => {
                     if self.opts.noexec && !self.opts.interactive {
@@ -349,35 +377,6 @@ impl Shell {
         } else {
             self.status
         }
-    }
-
-    /// Records statuses of background jobs that have finished, so they do
-    /// not linger as zombies while an interactive shell waits for input.
-    pub fn reap_background(&mut self) {
-        while let Some((pid, st)) = sys::try_wait_any() {
-            self.bg_pids.retain(|&p| p != pid);
-            self.bg_done.insert(pid, st);
-        }
-    }
-
-    /// Waits for a background job by pid; None if it is not our child.
-    pub fn wait_job(&mut self, pid: i32) -> Option<i32> {
-        if let Some(st) = self.bg_done.remove(&pid) {
-            return Some(st);
-        }
-        if !self.bg_pids.contains(&pid) {
-            return None;
-        }
-        let st = sys::wait_pid(pid);
-        self.bg_pids.retain(|&p| p != pid);
-        Some(st)
-    }
-
-    pub fn wait_all_jobs(&mut self) {
-        for pid in std::mem::take(&mut self.bg_pids) {
-            sys::wait_pid(pid);
-        }
-        self.bg_done.clear();
     }
 
     /// Locates a command in PATH.

@@ -1,0 +1,66 @@
+use flesh_exec::{sys, Flow, Shell};
+
+use crate::vars::shell_quote;
+
+fn name_of(sig: i32) -> String {
+    if sig == 0 {
+        "EXIT".into()
+    } else {
+        sys::signal_name(sig).map(String::from).unwrap_or_else(|| sig.to_string())
+    }
+}
+
+fn parse_sig(s: &str) -> Option<i32> {
+    if s == "0" || s.eq_ignore_ascii_case("EXIT") {
+        return Some(0);
+    }
+    sys::signal_number(s).filter(|&n| n > 0)
+}
+
+pub fn trap(sh: &mut Shell, args: &[String]) -> i32 {
+    let mut rest = &args[1..];
+    if rest.first().map(String::as_str) == Some("--") {
+        rest = &rest[1..];
+    }
+    if rest.is_empty() || rest == ["-p"] {
+        let mut out = String::new();
+        for (sig, action) in sh.traps_sorted() {
+            out.push_str(&format!("trap -- {} {}\n", shell_quote(&action), name_of(sig)));
+        }
+        sh.out(&out);
+        return 0;
+    }
+    if rest.first().map(String::as_str) == Some("-l") {
+        let names: Vec<String> = sys::SIGNALS.iter().map(|(n, x)| format!("{}) {}", x, n)).collect();
+        sh.out(&format!("{}\n", names.join("\n")));
+        return 0;
+    }
+    // POSIX: if the first operand is a number, every operand is a signal
+    // to reset; otherwise the first operand is the action.
+    let (action, sigs) = if rest[0].parse::<u32>().is_ok() {
+        (None, rest)
+    } else if rest[0] == "-" {
+        (None, &rest[1..])
+    } else {
+        (Some(rest[0].clone()), &rest[1..])
+    };
+    let mut st = 0;
+    for s in sigs {
+        match parse_sig(s) {
+            Some(n) if n == libc::SIGKILL || n == libc::SIGSTOP => {
+                sh.error(&format!("trap: {}: cannot be trapped", s));
+                st = 1;
+            }
+            Some(n) => sh.set_trap(n, action.clone()),
+            None => {
+                sh.error(&format!("trap: {}: bad trap", s));
+                st = 1;
+            }
+        }
+    }
+    if st != 0 && !sh.opts.interactive {
+        sh.flow = Flow::Exit;
+        sh.exit_status = st;
+    }
+    st
+}

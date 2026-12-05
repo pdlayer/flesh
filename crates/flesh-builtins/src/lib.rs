@@ -3,8 +3,11 @@
 mod control;
 mod fs;
 mod io;
+mod jobs;
 mod misc;
+mod opts;
 mod test;
+mod trap;
 mod vars;
 
 use flesh_exec::Shell;
@@ -25,6 +28,7 @@ pub fn register(sh: &mut Shell) {
         ("set", vars::set),
         ("shift", vars::shift),
         ("times", misc::times),
+        ("trap", trap::trap),
         ("unset", vars::unset),
     ];
     let regular: &[(&str, flesh_exec::BuiltinFn)] = &[
@@ -40,7 +44,14 @@ pub fn register(sh: &mut Shell) {
         ("[", test::bracket),
         ("type", misc::type_),
         ("command", misc::command),
-        ("wait", misc::wait),
+        ("wait", jobs::wait),
+        ("jobs", jobs::jobs),
+        ("fg", jobs::fg),
+        ("bg", jobs::bg),
+        ("kill", jobs::kill),
+        ("getopts", opts::getopts),
+        ("alias", opts::alias),
+        ("unalias", opts::unalias),
     ];
     for (name, f) in special {
         sh.register_builtin(name, *f, true);

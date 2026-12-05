@@ -1,0 +1,134 @@
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use flesh_exec::Shell;
+
+use crate::usage;
+use crate::vars::shell_quote;
+
+pub fn getopts(sh: &mut Shell, args: &[String]) -> i32 {
+    if args.len() < 3 {
+        return usage(sh, "getopts", "usage: getopts optstring name [arg...]");
+    }
+    let optstring = args[1].as_str();
+    let name = args[2].clone();
+    let params: Vec<String> = if args.len() > 3 { args[3..].to_vec() } else { sh.positional.clone() };
+    let silent = optstring.starts_with(':');
+    let spec = optstring.trim_start_matches(':');
+
+    let optind_text = sh.get_var("OPTIND").unwrap_or_default();
+    if optind_text != sh.getopts_optind {
+        sh.getopts_pos = 0;
+    }
+    let mut optind: usize = optind_text.trim().parse().unwrap_or(1).max(1);
+
+    let finish = |sh: &mut Shell, optind: usize| {
+        sh.getopts_pos = 0;
+        let _ = sh.set_var(&name, "?");
+        let _ = sh.unset_var("OPTARG");
+        let _ = sh.set_var("OPTIND", &optind.to_string());
+        sh.getopts_optind = optind.to_string();
+        1
+    };
+
+    if sh.getopts_pos == 0 {
+        let Some(arg) = params.get(optind - 1) else { return finish(sh, optind) };
+        if arg == "--" {
+            return finish(sh, optind + 1);
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return finish(sh, optind);
+        }
+        sh.getopts_pos = 1;
+    }
+    let arg: Vec<char> = params[optind - 1].chars().collect();
+    let c = arg[sh.getopts_pos];
+    sh.getopts_pos += 1;
+    let at_end = sh.getopts_pos >= arg.len();
+
+    let mut result = c.to_string();
+    let mut optarg: Option<String> = None;
+    let known = c != ':' && spec.contains(c);
+    let takes_arg = known && spec.chars().skip_while(|&x| x != c).nth(1) == Some(':');
+    if !known {
+        if silent {
+            optarg = Some(c.to_string());
+        } else {
+            sh.error(&format!("getopts: illegal option -- {}", c));
+        }
+        result = "?".into();
+    } else if takes_arg {
+        if !at_end {
+            optarg = Some(arg[sh.getopts_pos..].iter().collect());
+            sh.getopts_pos = arg.len();
+        } else if let Some(next) = params.get(optind) {
+            optarg = Some(next.clone());
+            optind += 1;
+        } else if silent {
+            optarg = Some(c.to_string());
+            result = ":".into();
+        } else {
+            sh.error(&format!("getopts: option requires an argument -- {}", c));
+            result = "?".into();
+        }
+    }
+    if sh.getopts_pos >= arg.len() {
+        optind += 1;
+        sh.getopts_pos = 0;
+    }
+    let _ = sh.set_var(&name, &result);
+    match optarg {
+        Some(v) => {
+            let _ = sh.set_var("OPTARG", &v);
+        }
+        None => {
+            let _ = sh.unset_var("OPTARG");
+        }
+    }
+    let _ = sh.set_var("OPTIND", &optind.to_string());
+    sh.getopts_optind = optind.to_string();
+    0
+}
+
+pub fn alias(sh: &mut Shell, args: &[String]) -> i32 {
+    if args.len() == 1 {
+        let mut names: Vec<(&String, &String)> = sh.aliases.iter().collect();
+        names.sort();
+        let out: String = names.iter().map(|(k, v)| format!("{}={}\n", k, shell_quote(v))).collect();
+        sh.out(&out);
+        return 0;
+    }
+    let mut st = 0;
+    let mut out = String::new();
+    for a in &args[1..] {
+        match a.split_once('=') {
+            Some((name, value)) if !name.is_empty() => {
+                Rc::make_mut(&mut sh.aliases).insert(name.to_string(), value.to_string());
+            }
+            _ => match sh.aliases.get(a.as_str()) {
+                Some(v) => out.push_str(&format!("{}={}\n", a, shell_quote(v))),
+                None => {
+                    sh.error(&format!("alias: {}: not found", a));
+                    st = 1;
+                }
+            },
+        }
+    }
+    sh.out(&out);
+    st
+}
+
+pub fn unalias(sh: &mut Shell, args: &[String]) -> i32 {
+    if args.get(1).map(String::as_str) == Some("-a") {
+        sh.aliases = Rc::new(HashMap::new());
+        return 0;
+    }
+    let mut st = 0;
+    for a in &args[1..] {
+        if Rc::make_mut(&mut sh.aliases).remove(a.as_str()).is_none() {
+            sh.error(&format!("unalias: {}: not found", a));
+            st = 1;
+        }
+    }
+    st
+}

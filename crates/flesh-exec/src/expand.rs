@@ -355,18 +355,19 @@ impl Shell {
     /// Makes the shell process a child: it must never return to the
     /// caller's loop, and Ctrl+C should reach it like any other command.
     pub(crate) fn enter_child(&mut self) {
-        self.in_subshell = true;
         if self.opts.interactive {
             for s in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
                 sys::default_signal(s);
             }
         }
+        self.reset_traps_for_child();
+        self.in_subshell = true;
         self.opts.interactive = false;
-        self.bg_pids.clear();
-        self.bg_done.clear();
+        self.jobs.clear();
     }
 
     pub(crate) fn exit_child(&mut self) -> ! {
+        self.run_exit_trap();
         let st = if self.flow == Flow::Exit { self.exit_status } else { self.status };
         sys::exit(st)
     }

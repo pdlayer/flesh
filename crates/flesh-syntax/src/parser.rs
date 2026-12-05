@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::is_name;
@@ -38,11 +40,80 @@ pub struct Parser {
     // is still in the middle of that line. When the newline is reached, the
     // parser jumps over the bodies it has already consumed: (newline, resume).
     heredoc_jump: Option<(usize, usize)>,
+    aliases: Rc<HashMap<String, String>>,
+    // Aliases being expanded and where their text ends: an alias may not
+    // expand itself again inside its own text (`alias ls='ls -F'`).
+    alias_guard: Vec<(String, usize)>,
+    // An alias whose value ends in a blank makes the word after its text
+    // an alias candidate too. Holds where that text ends.
+    alias_next_from: Option<usize>,
 }
 
 impl Parser {
     pub fn new(src: &str) -> Self {
-        Parser { s: src.chars().collect(), pos: 0, heredoc_jump: None }
+        Parser {
+            s: src.chars().collect(),
+            pos: 0,
+            heredoc_jump: None,
+            aliases: Rc::new(HashMap::new()),
+            alias_guard: Vec::new(),
+            alias_next_from: None,
+        }
+    }
+
+    /// Aliases to apply from the next command on.
+    pub fn set_aliases(&mut self, aliases: Rc<HashMap<String, String>>) {
+        self.aliases = aliases;
+    }
+
+    fn sub_parser(&self, src: &str) -> Parser {
+        let mut p = Parser::new(src);
+        p.aliases = Rc::clone(&self.aliases);
+        p
+    }
+
+    /// Replaces an alias name at the cursor with its value, directly in the
+    /// source, so the value is parsed like text the user typed. Returns
+    /// true if something was replaced.
+    fn expand_alias_here(&mut self) -> bool {
+        if self.aliases.is_empty() {
+            return false;
+        }
+        let pos = self.pos;
+        self.alias_guard.retain(|(_, end)| *end > pos);
+        let start = self.pos;
+        let mut end = start;
+        while end < self.s.len() && !Self::is_delim(Some(self.s[end])) {
+            if matches!(self.s[end], '\'' | '"' | '\\' | '$' | '`') {
+                return false;
+            }
+            end += 1;
+        }
+        if end == start {
+            return false;
+        }
+        let name: String = self.s[start..end].iter().collect();
+        if self.alias_guard.iter().any(|(n, _)| *n == name) {
+            return false;
+        }
+        let Some(value) = self.aliases.get(&name).cloned() else { return false };
+        let chars: Vec<char> = value.chars().collect();
+        let delta = chars.len() as isize - (end - start) as isize;
+        let shift = |p: usize| if p >= end { (p as isize + delta) as usize } else { p };
+        if let Some((nl, resume)) = self.heredoc_jump {
+            self.heredoc_jump = Some((shift(nl), shift(resume)));
+        }
+        for g in self.alias_guard.iter_mut() {
+            g.1 = shift(g.1);
+        }
+        self.alias_next_from = self.alias_next_from.map(shift);
+        let len = chars.len();
+        self.s.splice(start..end, chars);
+        self.alias_guard.push((name, start + len));
+        if value.ends_with(' ') || value.ends_with('\t') {
+            self.alias_next_from = Some(start + len);
+        }
+        true
     }
 
     pub fn pos(&self) -> usize {
@@ -302,6 +373,12 @@ impl Parser {
 
     fn parse_command(&mut self) -> Result<Command> {
         self.skip_blanks();
+        self.alias_next_from = None;
+        let mut guard = 0;
+        while guard < 100 && self.expand_alias_here() {
+            self.skip_blanks();
+            guard += 1;
+        }
         match self.peek() {
             None => return self.err("unexpected end of file"),
             Some('(') => {
@@ -496,6 +573,12 @@ impl Parser {
             if let Some(r) = self.try_parse_redirect()? {
                 sc.redirects.push(r);
                 continue;
+            }
+            if self.alias_next_from.is_some_and(|p| self.pos >= p) {
+                self.alias_next_from = None;
+                if self.expand_alias_here() {
+                    continue;
+                }
             }
             let w = self.parse_word()?;
             if sc.words.is_empty() {
@@ -895,7 +978,7 @@ impl Parser {
                 }
             }
         }
-        let mut sub = Parser::new(&text);
+        let mut sub = self.sub_parser(&text);
         Ok(WordPart::CommandSubst(sub.parse_all()?))
     }
 }
@@ -1003,6 +1086,24 @@ mod tests {
     fn heredocs_on_one_line_are_read_in_order() {
         let prog = parse("cat <<A <<B\na\nA\nb\nB\necho done\n");
         assert_eq!(prog.items.len(), 2);
+    }
+
+    #[test]
+    fn aliases_expand_in_command_position() {
+        let mut p = Parser::new("ll x\nls\n");
+        let mut a = HashMap::new();
+        a.insert("ll".to_string(), "ls -l ".to_string());
+        a.insert("ls".to_string(), "ls -F".to_string());
+        a.insert("x".to_string(), "/tmp".to_string());
+        p.set_aliases(Rc::new(a));
+        let prog = p.parse_all().unwrap();
+        let Command::Simple(sc) = &prog.items[0].and_or.first.commands[0] else { panic!() };
+        let words: Vec<_> = sc.words.iter().map(|w| w.as_literal().unwrap().to_string()).collect();
+        // `ll` gives `ls`, which is itself an alias; the trailing blank of
+        // `ll` still makes `x` an alias candidate.
+        assert_eq!(words, ["ls", "-F", "-l", "/tmp"]);
+        let Command::Simple(sc) = &prog.items[1].and_or.first.commands[0] else { panic!() };
+        assert_eq!(sc.words.len(), 2);
     }
 
     #[test]

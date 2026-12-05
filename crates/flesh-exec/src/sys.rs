@@ -3,6 +3,7 @@
 
 use std::ffi::CString;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn last_error() -> io::Error {
     io::Error::last_os_error()
@@ -200,10 +201,23 @@ pub fn set_signal(sig: i32, handler: libc::sighandler_t) {
     }
 }
 
-extern "C" fn noop_handler(_: i32) {}
+// Signal handlers may only touch async-signal-safe state, so they just
+// raise a flag; the shell runs the trap later, between commands.
+static PENDING: [AtomicBool; 65] = [const { AtomicBool::new(false) }; 65];
+
+extern "C" fn flag_handler(sig: i32) {
+    if let Some(f) = PENDING.get(sig as usize) {
+        f.store(true, Ordering::SeqCst);
+    }
+}
 
 pub fn catch_signal(sig: i32) {
-    set_signal(sig, noop_handler as *const () as libc::sighandler_t);
+    set_signal(sig, flag_handler as *const () as libc::sighandler_t);
+}
+
+/// Signals received since the last call, in numeric order.
+pub fn take_pending() -> Vec<i32> {
+    (1..PENDING.len()).filter(|&s| PENDING[s].swap(false, Ordering::SeqCst)).map(|s| s as i32).collect()
 }
 
 pub fn ignore_signal(sig: i32) {
@@ -239,4 +253,100 @@ pub fn home_of(user: &str) -> Option<String> {
 
 pub fn geteuid() -> u32 {
     unsafe { libc::geteuid() }
+}
+
+pub const SIGNALS: &[(&str, i32)] = &[
+    ("HUP", libc::SIGHUP),
+    ("INT", libc::SIGINT),
+    ("QUIT", libc::SIGQUIT),
+    ("ILL", libc::SIGILL),
+    ("TRAP", libc::SIGTRAP),
+    ("ABRT", libc::SIGABRT),
+    ("BUS", libc::SIGBUS),
+    ("FPE", libc::SIGFPE),
+    ("KILL", libc::SIGKILL),
+    ("USR1", libc::SIGUSR1),
+    ("SEGV", libc::SIGSEGV),
+    ("USR2", libc::SIGUSR2),
+    ("PIPE", libc::SIGPIPE),
+    ("ALRM", libc::SIGALRM),
+    ("TERM", libc::SIGTERM),
+    ("CHLD", libc::SIGCHLD),
+    ("CONT", libc::SIGCONT),
+    ("STOP", libc::SIGSTOP),
+    ("TSTP", libc::SIGTSTP),
+    ("TTIN", libc::SIGTTIN),
+    ("TTOU", libc::SIGTTOU),
+    ("URG", libc::SIGURG),
+    ("XCPU", libc::SIGXCPU),
+    ("XFSZ", libc::SIGXFSZ),
+    ("VTALRM", libc::SIGVTALRM),
+    ("PROF", libc::SIGPROF),
+    ("WINCH", libc::SIGWINCH),
+    ("IO", libc::SIGIO),
+    ("PWR", libc::SIGPWR),
+    ("SYS", libc::SIGSYS),
+];
+
+/// Accepts `TERM`, `SIGTERM`, `term` or `15`.
+pub fn signal_number(name: &str) -> Option<i32> {
+    if let Ok(n) = name.parse::<i32>() {
+        return (0..65).contains(&n).then_some(n);
+    }
+    let upper = name.to_ascii_uppercase();
+    let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
+    SIGNALS.iter().find(|(s, _)| *s == bare).map(|(_, n)| *n)
+}
+
+pub fn signal_name(n: i32) -> Option<&'static str> {
+    SIGNALS.iter().find(|(_, x)| *x == n).map(|(s, _)| *s)
+}
+
+/// Raw waitpid; None when there is nothing (more) to wait for.
+pub fn waitpid_raw(pid: i32, flags: i32) -> Option<(i32, i32)> {
+    let mut status = 0;
+    loop {
+        let r = unsafe { libc::waitpid(pid, &mut status, flags) };
+        if r < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        if r <= 0 {
+            return None;
+        }
+        return Some((r, status));
+    }
+}
+
+pub fn kill(pid: i32, sig: i32) -> io::Result<()> {
+    if unsafe { libc::kill(pid, sig) } < 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+pub fn setpgid(pid: i32, pgid: i32) {
+    unsafe { libc::setpgid(pid, pgid) };
+}
+
+pub fn getpgrp() -> i32 {
+    unsafe { libc::getpgrp() }
+}
+
+pub fn tcgetpgrp(fd: i32) -> i32 {
+    unsafe { libc::tcgetpgrp(fd) }
+}
+
+pub fn tcsetpgrp(fd: i32, pgid: i32) {
+    unsafe { libc::tcsetpgrp(fd, pgid) };
+}
+
+pub fn tcgetattr(fd: i32) -> Option<libc::termios> {
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(fd, &mut t) == 0).then_some(t)
+    }
+}
+
+pub fn tcsetattr(fd: i32, t: &libc::termios) {
+    unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, t) };
 }

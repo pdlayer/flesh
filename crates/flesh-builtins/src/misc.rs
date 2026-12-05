@@ -5,6 +5,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 enum Kind {
+    Alias(String),
     Keyword,
     Function,
     Special,
@@ -13,6 +14,9 @@ enum Kind {
 }
 
 fn classify(sh: &Shell, name: &str, skip_functions: bool) -> Option<Kind> {
+    if let Some(v) = sh.aliases.get(name) {
+        return Some(Kind::Alias(v.clone()));
+    }
     if KEYWORDS.contains(&name) {
         return Some(Kind::Keyword);
     }
@@ -31,6 +35,7 @@ fn classify(sh: &Shell, name: &str, skip_functions: bool) -> Option<Kind> {
 
 fn describe(name: &str, k: &Kind) -> String {
     match k {
+        Kind::Alias(v) => format!("{} is an alias for {}", name, v),
         Kind::Keyword => format!("{} is a shell keyword", name),
         Kind::Function => format!("{} is a shell function", name),
         Kind::Special => format!("{} is a special shell builtin", name),
@@ -84,6 +89,7 @@ pub fn command(sh: &mut Shell, args: &[String]) -> i32 {
                     Some(k) => {
                         let line = match (m, &k) {
                             ('v', Kind::File(p)) => p.clone(),
+                            ('v', Kind::Alias(v)) => format!("alias {}={}", name, crate::vars::shell_quote(v)),
                             ('v', _) => name.clone(),
                             _ => describe(name, &k),
                         };
@@ -101,26 +107,6 @@ pub fn command(sh: &mut Shell, args: &[String]) -> i32 {
         }
         None => sh.run_command_no_functions(rest),
     }
-}
-
-pub fn wait(sh: &mut Shell, args: &[String]) -> i32 {
-    if args.len() == 1 {
-        sh.wait_all_jobs();
-        return 0;
-    }
-    let mut st = 0;
-    for a in &args[1..] {
-        match a.parse::<i32>() {
-            Ok(pid) => {
-                st = sh.wait_job(pid).unwrap_or(127);
-            }
-            Err(_) => {
-                sh.error(&format!("wait: {}: not a process id", a));
-                st = 2;
-            }
-        }
-    }
-    st
 }
 
 pub fn times(sh: &mut Shell, _: &[String]) -> i32 {

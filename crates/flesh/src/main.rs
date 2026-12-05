@@ -112,23 +112,45 @@ fn prompt(sh: &mut Shell, var: &str) {
     let _ = sys::write_all(2, text.as_bytes());
 }
 
+/// Leaving the shell would leave stopped jobs behind, frozen forever.
+/// Warn once; a second `exit` or Ctrl+D in a row really exits.
+fn warn_stopped(sh: &mut Shell, warned: &mut bool) -> bool {
+    if *warned || !sh.has_stopped_jobs() {
+        return false;
+    }
+    *warned = true;
+    sh.error("there are stopped jobs");
+    true
+}
+
 fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
     let mut buf = String::new();
+    let mut warned = false;
     loop {
         if interactive {
-            sh.reap_background();
+            sh.notify_jobs();
             prompt(sh, if buf.is_empty() { "PS1" } else { "PS2" });
         }
         let line = match read_line(fd) {
             Ok(l) => l,
             Err(()) => {
-                // Ctrl+C at the prompt throws away the line being typed.
-                let _ = sys::write_all(2, b"\n");
-                buf.clear();
+                // A signal interrupted the read: Ctrl+C at the prompt throws
+                // away the line being typed; other signals may have traps.
+                if interactive {
+                    let _ = sys::write_all(2, b"\n");
+                    buf.clear();
+                }
+                sh.run_pending_traps();
+                if sh.flow == Flow::Exit {
+                    return;
+                }
                 continue;
             }
         };
         let Some(line) = line else {
+            if interactive && buf.is_empty() && warn_stopped(sh, &mut warned) {
+                continue;
+            }
             if !buf.is_empty() {
                 let mut p = Parser::new(&buf);
                 if let Err(e) = p.parse_all() {
@@ -143,6 +165,7 @@ fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
         }
         buf.push_str(&line);
         let mut p = Parser::new(&buf);
+        p.set_aliases(std::rc::Rc::clone(&sh.aliases));
         let mut progs = Vec::new();
         let mut incomplete = false;
         loop {
@@ -170,13 +193,19 @@ fn run_stream(sh: &mut Shell, fd: i32, interactive: bool) {
         if incomplete {
             continue;
         }
+        sh.current_line = buf.trim_end().to_string();
+        if !sh.current_line.trim_start().starts_with("exit") {
+            warned = false;
+        }
         buf.clear();
         for prog in progs {
             if sh.opts.noexec && !interactive {
                 continue;
             }
             sh.run_program(&prog);
-            match sh.flow {
+            let flow = sh.flow;
+            match flow {
+                Flow::Exit if interactive && warn_stopped(sh, &mut warned) => sh.flow = Flow::Normal,
                 Flow::Exit => return,
                 Flow::Normal => {}
                 // break/continue/return with nothing to act on: forget it.
@@ -233,8 +262,10 @@ fn main() {
             sys::catch_signal(libc::SIGINT);
             sys::ignore_signal(libc::SIGQUIT);
             sys::ignore_signal(libc::SIGTERM);
+            sh.init_job_control();
         }
         run_stream(&mut sh, 0, interactive);
     }
+    sh.run_exit_trap();
     std::process::exit(sh.final_status());
 }
