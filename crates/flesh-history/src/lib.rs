@@ -287,11 +287,162 @@ impl History {
             slot.0 += s + 1;
         }
         // Recency breaks ties: `seen` is lower for more recent commands.
-        scores
+        // Pick the highest-ranked candidate whose relative `cd` / `./` paths
+        // actually exist in `cwd`.
+        let mut ranked: Vec<(&str, i64, usize)> = scores
             .into_iter()
-            .max_by_key(|(_, (score, first_seen))| (*score - (*first_seen as i64) / 25, std::cmp::Reverse(*first_seen)))
-            .map(|(c, _)| c.to_string())
+            .map(|(c, (score, first_seen))| (c, score - (first_seen as i64) / 25, first_seen))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        ranked
+            .into_iter()
+            .find(|(c, _, _)| fits_cwd(c, cwd))
+            .map(|(c, _, _)| c.to_string())
     }
+}
+
+/// Returns `false` when `cmd` starts with a literal relative `./<exe>`,
+/// `../<exe>` or `cd <dir>` that does not exist in `cwd`. Arguments are not
+/// checked (they may be output paths like `-o ./app` or `cp a ./b`), and
+/// chained `cd dir && ./run` checks `./run` inside `dir`.
+fn fits_cwd(cmd: &str, cwd: &str) -> bool {
+    if cwd.is_empty() {
+        return true;
+    }
+    let mut cur_dir = PathBuf::from(cwd);
+    if !cur_dir.is_dir() {
+        return true;
+    }
+    let mut rest = cmd;
+    loop {
+        let (words, next) = next_command_words(rest);
+        let mut i = 0;
+        while i < words.len() && is_assignment_word(&words[i]) {
+            i += 1;
+        }
+        let Some(first) = words.get(i) else { return true };
+        if (first.starts_with("./") || first.starts_with("../")) && is_literal_path(first) {
+            return cur_dir.join(first).exists();
+        }
+        if first == "cd" || first == "pushd" {
+            let mut j = i + 1;
+            while let Some(w) = words.get(j) {
+                if w == "--" {
+                    j += 1;
+                    break;
+                }
+                if w == "-L" || w == "-P" {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(target) = words.get(j) {
+                if !target.is_empty()
+                    && target != "-"
+                    && !target.starts_with('/')
+                    && !target.starts_with('~')
+                    && is_literal_path(target)
+                {
+                    let next_dir = cur_dir.join(target);
+                    if !next_dir.is_dir() {
+                        return false;
+                    }
+                    // Follow `cd dir && ./run` into `dir`.
+                    if let Some(tail) = next {
+                        cur_dir = next_dir;
+                        rest = tail;
+                        continue;
+                    }
+                }
+            }
+            return true;
+        }
+        // Any other first command (e.g. `mkdir x && cd x`) may create what
+        // follows, so stop checking here.
+        return true;
+    }
+}
+
+fn is_literal_path(s: &str) -> bool {
+    !s.chars().any(|c| matches!(c, '$' | '`' | '*' | '?' | '[' | '{'))
+}
+
+fn is_assignment_word(w: &str) -> bool {
+    let Some((name, _)) = w.split_once('=') else { return false };
+    !name.is_empty()
+        && name.chars().next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Splits the next simple command in `cmd` into unquoted words, stopping at
+/// shell control operators. When stopped at `&&` or `;`, returns the slice
+/// after the operator so `cd dir && ./run` can be followed.
+fn next_command_words(cmd: &str) -> (Vec<String>, Option<&str>) {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.char_indices().peekable();
+    let mut next = None;
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            ';' => {
+                next = Some(&cmd[idx + 1..]);
+                break;
+            }
+            '&' => {
+                if chars.peek().is_some_and(|&(_, n)| n == '&') {
+                    next = Some(&cmd[idx + 2..]);
+                }
+                break;
+            }
+            '|' | '<' | '>' => break,
+            '\\' => {
+                in_word = true;
+                if let Some((_, n)) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            '\'' => {
+                in_word = true;
+                for (_, n) in chars.by_ref() {
+                    if n == '\'' {
+                        break;
+                    }
+                    cur.push(n);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some((_, n)) = chars.next() {
+                    if n == '"' {
+                        break;
+                    }
+                    if n == '\\' {
+                        if let Some((_, esc)) = chars.next() {
+                            cur.push(esc);
+                        }
+                    } else {
+                        cur.push(n);
+                    }
+                }
+            }
+            _ => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    (words, next)
 }
 
 /// An exclusive flock, released (with the file) on drop.
@@ -524,6 +675,49 @@ mod tests {
         assert_eq!(h.suggest("git pul", "/a").as_deref(), Some("git pull"));
         assert_eq!(h.suggest("git push", "/a").as_deref(), Some("git push --force"));
         assert_eq!(h.suggest("zzz", "/a"), None);
+    }
+
+    #[test]
+    fn suggestions_filter_missing_relative_paths() {
+        let p = tmp("suggest_cwd");
+        let dir = std::env::temp_dir().join(format!("flesh-suggest-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real_sub")).unwrap();
+        std::fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let mut h = History::open(&p, Format::Binary).unwrap();
+        h.add(entry("cd real_sub", &cwd, 0)).unwrap();
+        h.add(entry("cd missing_sub", "/somewhere/else", 0)).unwrap();
+        h.add(entry("cd missing_sub", "/somewhere/else", 0)).unwrap();
+        h.add(entry("./run.sh", &cwd, 0)).unwrap();
+        h.add(entry("./cbuild pkg foo", "/somewhere/else", 0)).unwrap();
+        h.add(entry("./cbuild pkg foo", "/somewhere/else", 0)).unwrap();
+
+        // Missing relative `cd` and `./` are filtered out in favor of ones that exist in `cwd`.
+        assert_eq!(h.suggest("cd ", &cwd).as_deref(), Some("cd real_sub"));
+        assert_eq!(h.suggest("cd miss", &cwd), None);
+        assert_eq!(h.suggest("./", &cwd).as_deref(), Some("./run.sh"));
+        assert_eq!(h.suggest("./cb", &cwd), None);
+
+        // Output `./` arguments and `mkdir x && cd x` must NOT be dropped.
+        h.add(entry("cc main.c -o ./app", &cwd, 0)).unwrap();
+        h.add(entry("cp config ./config.bak", &cwd, 0)).unwrap();
+        h.add(entry("git clone https://example.com ./dir", &cwd, 0)).unwrap();
+        h.add(entry("mkdir newdir && cd newdir", &cwd, 0)).unwrap();
+        assert_eq!(h.suggest("cc ", &cwd).as_deref(), Some("cc main.c -o ./app"));
+        assert_eq!(h.suggest("cp ", &cwd).as_deref(), Some("cp config ./config.bak"));
+        assert_eq!(h.suggest("git cl", &cwd).as_deref(), Some("git clone https://example.com ./dir"));
+        assert_eq!(h.suggest("mkdir ", &cwd).as_deref(), Some("mkdir newdir && cd newdir"));
+
+        // `cd real_sub && ./inner` checks `./inner` inside `real_sub`, not `cwd`.
+        std::fs::write(dir.join("real_sub/inner"), "#!/bin/sh\n").unwrap();
+        h.add(entry("cd real_sub && ./inner", &cwd, 0)).unwrap();
+        h.add(entry("cd real_sub && ./missing", &cwd, 0)).unwrap();
+        assert_eq!(h.suggest("cd real_sub && ./in", &cwd).as_deref(), Some("cd real_sub && ./inner"));
+        assert_eq!(h.suggest("cd real_sub && ./mi", &cwd), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

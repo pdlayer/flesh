@@ -102,8 +102,13 @@ cat <<EOF
 heredoc_arr=${arr[2]}
 EOF
 
-# 16. (( ... )) fallback to nested subshell
+# 16. (( ... )) and $(( ... )) fallback to nested subshell
 ((echo sub1); (echo sub2))
+echo $((echo sub3); (echo sub4))
+echo "arith_pow_sc=$(( 0 && 2 ** -1 ))"
+echo "arith_tern_comma=$(( 1 ? 2, 3 : 4 ))"
+! ! true; echo "notnot=$?"
+! ! ! true; echo "notnotnot=$?"
 
 # 17. Arithmetic recursion limit (no crash)
 ra=rb; rb=ra
@@ -142,5 +147,9 @@ echo "unset_arith=${ua[*]}"
 read -t 0 <<< "ready"
 echo "read_t0_ready=$?"
 (sleep 0.2) | { read -t 0.05 rt; st=$?; [ "$st" -gt 128 ] && echo "read_timeout=ok" || echo "read_timeout=BAD($st)"; }
+
+# 23. cd -L nonexistent/.. fails & set -u in arithmetic
+(cd /tmp && cd nonexistent_flesh_dir_xyz/.. 2>/dev/null; echo "cd_bad=$?")
+(set -u; unset UNSET_ARITH; echo $((UNSET_ARITH)) 2>/dev/null) && echo "arith_u=BAD" || echo "arith_u=ok"
 
 

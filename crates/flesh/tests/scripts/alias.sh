@@ -1,6 +1,6 @@
 alias say='echo said'
 say hello
-alias say
+alias say | grep -q 'echo said' && echo alias_listed
 alias ll='say long '
 alias x=world
 ll x

@@ -14,19 +14,35 @@ fn run_with(shell: &str, args: &[&str], script: &Path) -> (String, i32) {
     (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1))
 }
 
+fn find_shell(name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    ["/usr/local/bin", "/usr/bin", "/bin"]
+        .into_iter()
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+}
+
 #[test]
 fn scripts_match_dash() {
-    let Some(dash) = ["/usr/bin/dash", "/bin/dash"].into_iter().find(|p| Path::new(p).exists()) else {
+    let Some(dash) = find_shell("dash") else {
         eprintln!("dash not installed, skipping differential tests");
         return;
     };
+    let dash = dash.to_string_lossy();
     let flesh = env!("CARGO_BIN_EXE_flesh");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts");
     let mut scripts: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     scripts.sort();
     let mut failures = Vec::new();
     for s in &scripts {
-        let expected = run(dash, s);
+        let expected = run(&dash, s);
         let got = run(flesh, s);
         if expected != got {
             failures.push(format!(
@@ -46,17 +62,18 @@ fn scripts_match_dash() {
 /// and must agree with bash itself.
 #[test]
 fn bash_scripts_match_bash() {
-    let Some(bash) = ["/usr/bin/bash", "/bin/bash"].into_iter().find(|p| Path::new(p).exists()) else {
+    let Some(bash) = find_shell("bash") else {
         eprintln!("bash not installed, skipping");
         return;
     };
+    let bash = bash.to_string_lossy();
     let flesh = env!("CARGO_BIN_EXE_flesh");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bash");
     let mut scripts: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     scripts.sort();
     let mut failures = Vec::new();
     for s in &scripts {
-        let expected = run(bash, s);
+        let expected = run(&bash, s);
         let got = run_with(flesh, &["--bash"], s);
         if expected != got {
             failures.push(format!("{}\n--- bash (status {})\n{}--- flesh (status {})\n{}", s.display(), expected.1, expected.0, got.1, got.0));

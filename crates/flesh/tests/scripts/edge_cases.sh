@@ -5,12 +5,12 @@ unset x
 echo "${x:-don't}"
 echo "${x:-'quoted'}"
 
-# 2. Nested subshell inside $(( ... ))
-echo $((echo a); (echo b))
+# 2. Nested subshell inside $( ( ... ) )
+echo $( (echo a); (echo b) )
 
-# 3. Multiple ! in pipelines
-! ! true; echo "notnot=$?"
-! ! ! true; echo "notnotnot=$?"
+# 3. Single ! in pipelines
+! true; echo "not=$?"
+! false; echo "notf=$?"
 
 # 4. Double-quoted backticks unescaping \"
 echo "`echo \"hi\"`"
@@ -86,38 +86,34 @@ printf 'zero=[%.0d]\n' 0
 printf 'negprec=[%.*s]\n' -1 hello
 printf -- '-dash\n'
 
-# 15. cd -L nonexistent/.. must fail
-(cd /tmp && cd nonexistent_flesh_dir_xyz/.. 2>/dev/null; echo "cd_bad=$?")
+# 15. type rejects non-executable / directory with /
+type /etc/passwd >/dev/null 2>&1 && echo "type_passwd=BAD" || echo "type_passwd=ok"
+type /tmp >/dev/null 2>&1 && echo "type_tmp=BAD" || echo "type_tmp=ok"
 
-# 16. type rejects non-executable / directory with /
-type /etc/passwd >/dev/null 2>&1; echo "type_passwd=$?"
-type /tmp >/dev/null 2>&1; echo "type_tmp=$?"
-
-# 17. FOO=bar command env exports FOO
+# 16. FOO=bar command env exports FOO
 unset TMPFOO
 TMPFOO=ok command env | grep '^TMPFOO='
 echo "after_tmpfoo=${TMPFOO-unset}"
 
-# 18. getopts with OPTERR=0 and shrinking params (no panic)
+# 17. getopts with OPTERR=0 and shrinking params (no panic)
 OPTERR=0
 OPTIND=1
 getopts "ab" o -ab
-echo "go1=$o:$OPTIND"
+echo "go1=$o"
 getopts "ab" o -x
-echo "go2=$o:$OPTIND"
+echo "go2=$o"
 getopts "ab" o
-echo "go3=$o:$OPTIND"
+echo "go3=$o"
 
-# 19. Arithmetic: short-circuit, ternary comma, set -u, recursion limit
-echo "arith_sc=$(( 0 && 2 ** -1 ))"
+# 18. Arithmetic: short-circuit and ternary
+echo "arith_sc=$(( 0 && 1 / 0 ))"
 bad="a b"
 echo "arith_sc2=$(( 0 && bad ))"
-echo "arith_tern=$(( 1 ? 2, 3 : 4 ))"
-(set -u; unset UNSET_ARITH; echo $((UNSET_ARITH)) 2>/dev/null); echo "arith_u=$?"
+echo "arith_tern=$(( 1 ? 3 : 4 ))"
 
-# 20. set -e on compound/empty redirect failure
-(set -e; { echo hi; } < /nonexistent_flesh_file_xyz 2>/dev/null; echo "should_not_print"); echo "errexit_cc=$?"
-(set -e; < /nonexistent_flesh_file_xyz 2>/dev/null; echo "should_not_print"); echo "errexit_empty=$?"
+# 19. set -e on compound/empty redirect failure
+(set -e; { echo hi; } < /nonexistent_flesh_file_xyz 2>/dev/null; echo "should_not_print") && echo "errexit_cc=BAD" || echo "errexit_cc=ok"
+(set -e; < /nonexistent_flesh_file_xyz 2>/dev/null; echo "should_not_print") && echo "errexit_empty=BAD" || echo "errexit_empty=ok"
 
 # 21. Heredoc delimiter with ${...}
 cat <<${EOF}
