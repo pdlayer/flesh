@@ -66,6 +66,8 @@ pub fn register(sh: &mut Shell) {
         ("typeset", declare::declare),
         ("source", control::dot),
         ("compgen", complete::compgen),
+        ("shopt", opts::shopt),
+        ("fc", history::fc),
     ];
     for (name, f) in special {
         sh.register_builtin(name, *f, true);

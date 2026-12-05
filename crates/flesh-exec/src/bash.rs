@@ -26,7 +26,7 @@ impl Shell {
                 match op.as_str() {
                     "==" | "=" | "!=" => {
                         let pat = self.expand_pattern(r)?;
-                        pattern::matches(&pat, &a) == (op != "!=")
+                        pattern::matches_with(&pat, &a, self.opts.match_opts(true)) == (op != "!=")
                     }
                     "=~" => {
                         let re = self.expand_regex(r)?;
@@ -302,7 +302,7 @@ fn sequence(s: &str) -> Option<Vec<String>> {
 }
 
 /// `${v/pat/rep}` and friends on one string.
-pub(crate) fn replace(v: &str, pat: &str, with: &str, mode: ReplaceMode) -> String {
+pub(crate) fn replace(v: &str, pat: &str, with: &str, mode: ReplaceMode, mo: pattern::MatchOpts) -> String {
     if pat.is_empty() {
         return v.to_string();
     }
@@ -310,7 +310,7 @@ pub(crate) fn replace(v: &str, pat: &str, with: &str, mode: ReplaceMode) -> Stri
     match mode {
         ReplaceMode::Prefix => {
             for &j in b.iter().rev() {
-                if pattern::matches(pat, &v[..j]) {
+                if pattern::matches_with(pat, &v[..j], mo) {
                     return format!("{}{}", with, &v[j..]);
                 }
             }
@@ -318,7 +318,7 @@ pub(crate) fn replace(v: &str, pat: &str, with: &str, mode: ReplaceMode) -> Stri
         }
         ReplaceMode::Suffix => {
             for &i in &b {
-                if pattern::matches(pat, &v[i..]) {
+                if pattern::matches_with(pat, &v[i..], mo) {
                     return format!("{}{}", &v[..i], with);
                 }
             }
@@ -330,7 +330,7 @@ pub(crate) fn replace(v: &str, pat: &str, with: &str, mode: ReplaceMode) -> Stri
             while k < b.len() {
                 let i = b[k];
                 // Longest match starting here.
-                let hit = b[k + 1..].iter().rev().find(|&&j| pattern::matches(pat, &v[i..j])).copied();
+                let hit = b[k + 1..].iter().rev().find(|&&j| pattern::matches_with(pat, &v[i..j], mo)).copied();
                 match hit {
                     Some(j) => {
                         out.push_str(with);
@@ -395,10 +395,10 @@ mod tests {
 
     #[test]
     fn replacing() {
-        assert_eq!(replace("hello world", "o", "0", ReplaceMode::All), "hell0 w0rld");
-        assert_eq!(replace("hello world", "o", "0", ReplaceMode::First), "hell0 world");
-        assert_eq!(replace("hello", "h*l", "J", ReplaceMode::Prefix), "Jo");
-        assert_eq!(replace("file.tar.gz", ".*", "", ReplaceMode::Suffix), "file");
+        assert_eq!(replace("hello world", "o", "0", ReplaceMode::All, Default::default()), "hell0 w0rld");
+        assert_eq!(replace("hello world", "o", "0", ReplaceMode::First, Default::default()), "hell0 world");
+        assert_eq!(replace("hello", "h*l", "J", ReplaceMode::Prefix, Default::default()), "Jo");
+        assert_eq!(replace("file.tar.gz", ".*", "", ReplaceMode::Suffix, Default::default()), "file");
         assert_eq!(change_case("hello", true, false), "Hello");
         assert_eq!(substring(&['a', 'b', 'c', 'd'], -2, None), ['c', 'd']);
     }

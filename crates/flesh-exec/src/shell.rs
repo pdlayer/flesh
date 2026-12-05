@@ -61,6 +61,18 @@ pub struct Options {
     pub procsubst: bool,
     pub arithfor: bool,
     pub interactive: bool,
+    // `shopt` options.
+    pub extglob: bool,
+    pub nullglob: bool,
+    pub failglob: bool,
+    pub dotglob: bool,
+    pub nocaseglob: bool,
+    pub nocasematch: bool,
+    pub globstar: bool,
+    /// bash `shopt` options flesh accepts but that change nothing, so
+    /// bash startup files and completion scripts can set them; only
+    /// values that differ from the default are kept.
+    pub shopt_other: std::collections::BTreeMap<String, bool>,
     /// Started as `sh` or with `--posix`: no flesh extensions.
     pub posix: bool,
 }
@@ -93,11 +105,97 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("arithfor", None),
 ];
 
+/// Options for `shopt` that change how flesh behaves.
+pub const SHOPT_NAMES: &[&str] = &["dotglob", "extglob", "failglob", "globstar", "nocaseglob", "nocasematch", "nullglob"];
+
+/// bash `shopt` options that are accepted without effect, with bash's
+/// default value.
+pub const SHOPT_COMPAT: &[(&str, bool)] = &[
+    ("autocd", false),
+    ("cdspell", false),
+    ("checkhash", false),
+    ("checkjobs", false),
+    ("checkwinsize", true),
+    ("cmdhist", true),
+    ("complete_fullquote", true),
+    ("direxpand", false),
+    ("dirspell", false),
+    ("expand_aliases", true),
+    ("extquote", true),
+    ("force_fignore", true),
+    ("histappend", false),
+    ("histreedit", false),
+    ("histverify", false),
+    ("hostcomplete", true),
+    ("interactive_comments", true),
+    ("lithist", false),
+    ("no_empty_cmd_completion", false),
+    ("progcomp", true),
+    ("progcomp_alias", false),
+    ("promptvars", true),
+    ("sourcepath", true),
+];
+
 /// The options `set -o bash` switches together.
 pub const BASH_FEATURES: &[&str] =
     &["dbracket", "arrays", "assoc", "local", "source", "brace", "herestring", "subst", "procsubst", "arithfor"];
 
 impl Options {
+    /// Value of a `shopt` option; None for names shopt does not know.
+    pub fn shopt_get(&self, name: &str) -> Option<bool> {
+        Some(match name {
+            "extglob" => self.extglob,
+            "nullglob" => self.nullglob,
+            "failglob" => self.failglob,
+            "dotglob" => self.dotglob,
+            "nocaseglob" => self.nocaseglob,
+            "nocasematch" => self.nocasematch,
+            "globstar" => self.globstar,
+            _ => {
+                let default = SHOPT_COMPAT.iter().find(|(n, _)| *n == name)?.1;
+                self.shopt_other.get(name).copied().unwrap_or(default)
+            }
+        })
+    }
+
+    /// Sets a `shopt` option; false for unknown names.
+    pub fn shopt_set(&mut self, name: &str, on: bool) -> bool {
+        let slot = match name {
+            "extglob" => &mut self.extglob,
+            "nullglob" => &mut self.nullglob,
+            "failglob" => &mut self.failglob,
+            "dotglob" => &mut self.dotglob,
+            "nocaseglob" => &mut self.nocaseglob,
+            "nocasematch" => &mut self.nocasematch,
+            "globstar" => &mut self.globstar,
+            _ => {
+                let Some(&(_, default)) = SHOPT_COMPAT.iter().find(|(n, _)| *n == name) else { return false };
+                if on == default {
+                    self.shopt_other.remove(name);
+                } else {
+                    self.shopt_other.insert(name.to_string(), on);
+                }
+                return true;
+            }
+        };
+        *slot = on;
+        true
+    }
+
+    /// How patterns match in `case`, `[[ == ]]` (`casematch`) and in
+    /// parameter expansions.
+    pub fn match_opts(&self, casematch: bool) -> crate::pattern::MatchOpts {
+        crate::pattern::MatchOpts { extglob: self.extglob, nocase: casematch && self.nocasematch }
+    }
+
+    pub fn glob_opts(&self) -> crate::pattern::GlobOpts {
+        crate::pattern::GlobOpts {
+            matching: crate::pattern::MatchOpts { extglob: self.extglob, nocase: self.nocaseglob },
+            dotglob: self.dotglob,
+            globstar: self.globstar,
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<bool> {
         Some(match name {
             "allexport" => self.allexport,
@@ -178,6 +276,7 @@ impl Options {
             subst: self.subst,
             procsubst: self.procsubst,
             arithfor: self.arithfor,
+            extglob: self.extglob,
         }
     }
 
@@ -207,6 +306,9 @@ pub enum Flow {
     Continue(u32),
     Return,
     Exit,
+    /// Abandon the rest of the command line being run, as bash does after
+    /// a failglob error; the top level resets it.
+    Discard,
 }
 
 /// One prompt segment as configured, e.g. `duration:min=2s`.
@@ -316,6 +418,12 @@ pub struct Shell {
     /// shell does not (every line is "line 1" there).
     pub report_lines: bool,
     pub shell_pid: i32,
+    /// The last expansion error was failglob's: bash fails only that
+    /// command instead of leaving a non-interactive shell.
+    pub(crate) glob_failed: bool,
+    /// Nesting of run_source (scripts, `.`, eval, traps): only the
+    /// outermost one turns Flow::Discard back into Normal.
+    run_depth: u32,
 }
 
 impl Default for Shell {
@@ -362,6 +470,8 @@ impl Shell {
             lineno: 0,
             report_lines: false,
             shell_pid: sys::getpid(),
+            glob_failed: false,
+            run_depth: 0,
         }
     }
 
@@ -732,6 +842,13 @@ impl Shell {
 
     /// Parses and runs source text one complete command at a time.
     pub fn run_source(&mut self, src: &str) -> i32 {
+        self.run_depth += 1;
+        let st = self.run_source_inner(src);
+        self.run_depth -= 1;
+        st
+    }
+
+    fn run_source_inner(&mut self, src: &str) -> i32 {
         let mut p = Parser::new(src);
         loop {
             // Aliases and bash options changed by one command apply from
@@ -744,6 +861,9 @@ impl Shell {
                         continue;
                     }
                     self.run_program(&prog);
+                    if self.flow == Flow::Discard && self.run_depth == 1 && self.func_depth == 0 {
+                        self.flow = Flow::Normal;
+                    }
                     if self.flow != Flow::Normal {
                         break;
                     }

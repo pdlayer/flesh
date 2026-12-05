@@ -363,7 +363,7 @@ impl Shell {
                             Ok(p) => p,
                             Err(e) => return self.expansion_failed(e),
                         };
-                        if pattern::matches(&p, &subject) {
+                        if pattern::matches_with(&p, &subject, self.opts.match_opts(true)) {
                             return self.run_program(&arm.body);
                         }
                     }
@@ -391,12 +391,19 @@ impl Shell {
                     false
                 }
             }
-            Flow::Return | Flow::Exit => true,
+            Flow::Return | Flow::Exit | Flow::Discard => true,
         }
     }
 
     fn expansion_failed(&mut self, e: ExpandError) -> i32 {
         self.error(&e.0);
+        if std::mem::take(&mut self.glob_failed) {
+            self.status = 1;
+            if self.flow == Flow::Normal {
+                self.flow = Flow::Discard;
+            }
+            return 1;
+        }
         // POSIX: an expansion error makes a non-interactive shell exit.
         if !self.opts.interactive {
             self.flow = Flow::Exit;
