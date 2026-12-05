@@ -354,6 +354,7 @@ your interactive shell.
 | `subst` | `${v:offset:length}`, `${v/pat/rep}`, `${v//pat/rep}`, `${v/#pat/rep}`, `${v/%pat/rep}`, `${v^}`, `${v^^}`, `${v,}`, `${v,,}`, `${!name}`, `${@:2}` |
 | `procsubst` | `<(cmd)` and `>(cmd)` |
 | `arithfor` | `for ((i = 0; i < n; i++))` and `(( expression ))` |
+| `ampredir` | `cmd &> file` and `cmd &>> file` (stdout and stderr together); without it POSIX reads `cmd &>file` as `cmd &` then `>file` |
 
 ### shopt
 
@@ -396,6 +397,13 @@ script does:
 - `printf -v name`, `read -a -d -n -p`, `mapfile`/`readarray`,
   `type -t -p -P -a -f`, `declare -F`, `eval -- text`
 - `.` sets `BASH_SOURCE` to the file being read (with arrays on)
+- `$'...'` quoting with C escapes (`\n`, `\t`, `\e`, `\x41`, `\101`,
+  `\u00e9`, `\cA`), part of POSIX since 2024
+- `unset` of a variable that is local to a calling function removes that
+  local, so the caller's value shows again, as in bash (the "upvars"
+  trick bash-completion uses to return values)
+- `compgen -W` and `complete -W` expand the word list (quotes, `$var`,
+  `"${a[@]}"`, `$(...)`) before splitting it
 
 Arithmetic understands `++`, `--`, `**`, `,`, `base#number` and array
 elements in every mode, since none of them changes a valid POSIX
@@ -424,8 +432,8 @@ do, which in rare cases differs from bash's longest match.
 These are planned and missing today, so scripts that use them will not
 work yet:
 
-- `$'...'` quoting, which many bash-completion scripts use: until it
-  is there, some of their completions come back empty
+- bash-completion scripts that parse `--help` output (tar, for example)
+  still come back empty in some cases
 - character sets other than UTF-8 and plain ASCII
 
 ## Configuration

@@ -68,6 +68,8 @@ pub struct Features {
     pub arithfor: bool,
     /// Words may contain `?(..)`, `*(..)`, `+(..)`, `@(..)` and `!(..)`.
     pub extglob: bool,
+    /// `&>file` and `&>>file` (otherwise `cmd &>file` is `cmd &` then `>file`).
+    pub ampredir: bool,
 }
 
 /// What a piece of source text is, as far as highlighting cares.
@@ -974,6 +976,7 @@ impl Parser {
         loop {
             self.skip_blanks();
             match self.peek() {
+                Some('&') if self.features.ampredir && self.peek_at(1) == Some('>') => {}
                 None | Some('\n' | ';' | '&' | '|' | ')') => break,
                 Some('(') => {
                     let fname = match (sc.words.as_slice(), sc.assignments.is_empty(), sc.redirects.is_empty()) {
@@ -1073,6 +1076,15 @@ impl Parser {
         if self.features.procsubst && (self.starts_with("<(") || self.starts_with(">(")) {
             self.pos = save;
             return Ok(None);
+        }
+        if self.features.ampredir && fd.is_none() && self.starts_with("&>") {
+            let (len, op) = if self.starts_with("&>>") { (3, RedirOp::AppendBoth) } else { (2, RedirOp::OutputBoth) };
+            self.pos += len;
+            self.mark(save, self.pos, TokenKind::Redirect);
+            self.skip_blanks();
+            let target = self.parse_word()?;
+            self.mark(target.span.start, target.span.end, TokenKind::Argument);
+            return Ok(Some(Redirect { fd: None, op, target }));
         }
         if self.features.herestring && self.starts_with("<<<") {
             self.pos += 3;
@@ -1248,6 +1260,38 @@ impl Parser {
                     let inner = self.parse_dq_parts(false);
                     self.mark(open, self.pos, TokenKind::String);
                     parts.push(WordPart::DoubleQuoted(inner?));
+                }
+                '$' if self.peek_at(1) == Some('\'') => {
+                    // $'...': backslash escapes as in C (bash, POSIX 2024).
+                    flush(&mut lit, &mut parts);
+                    let open = self.pos;
+                    self.pos += 2;
+                    let mut raw = String::new();
+                    loop {
+                        match self.peek() {
+                            None => {
+                                self.mark(open, self.pos, TokenKind::String);
+                                return self.err("unterminated $' quote");
+                            }
+                            Some('\'') => break,
+                            Some('\\') => {
+                                raw.push('\\');
+                                if let Some(n) = self.peek_at(1) {
+                                    raw.push(n);
+                                    self.pos += 2;
+                                } else {
+                                    self.pos += 1;
+                                }
+                            }
+                            Some(ch) => {
+                                raw.push(ch);
+                                self.pos += 1;
+                            }
+                        }
+                    }
+                    self.pos += 1;
+                    self.mark(open, self.pos, TokenKind::String);
+                    parts.push(WordPart::Quoted(ansi_c_unescape(&raw)));
                 }
                 '$' => match self.parse_dollar()? {
                     Some(p) => {
@@ -1777,5 +1821,98 @@ mod tests {
         let Command::Simple(sc) = &prog.items[0].and_or.first.commands[0] else { panic!() };
         assert_eq!(sc.assignments.len(), 1);
         assert_eq!(sc.words.len(), 2);
+    }
+}
+
+
+/// Decodes the body of `$'...'`: `\a \b \e \E \f \n \r \t \v \\ \' \" \?`,
+/// octal `\nnn`, hex `\xHH`, Unicode `\uHHHH` and `\UHHHHHHHH`, control
+/// characters `\cX`. Unknown escapes stay as written. A NUL ends the
+/// string, as in bash.
+pub fn ansi_c_unescape(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let digits = |c: &[char], start: usize, max: usize, radix: u32| -> (u32, usize) {
+        let mut v = 0u32;
+        let mut n = 0;
+        while n < max && start + n < c.len() {
+            match c[start + n].to_digit(radix) {
+                Some(d) => {
+                    v = v.wrapping_mul(radix).wrapping_add(d);
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        (v, n)
+    };
+    while i < c.len() {
+        if c[i] != '\\' || i + 1 >= c.len() {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        let e = c[i + 1];
+        i += 2;
+        let ch: Option<char> = match e {
+            'a' => Some('\x07'),
+            'b' => Some('\x08'),
+            'e' | 'E' => Some('\x1b'),
+            'f' => Some('\x0c'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'v' => Some('\x0b'),
+            '\\' | '\'' | '"' | '?' => Some(e),
+            '0'..='7' => {
+                let (v, n) = digits(&c, i - 1, 3, 8);
+                i = i - 1 + n;
+                char::from_u32(v & 0xff)
+            }
+            'x' | 'u' | 'U' => {
+                let max = match e {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let (v, n) = digits(&c, i, max, 16);
+                if n == 0 {
+                    out.push('\\');
+                    out.push(e);
+                    continue;
+                }
+                i += n;
+                char::from_u32(v)
+            }
+            'c' if i < c.len() => {
+                let x = c[i];
+                i += 1;
+                char::from_u32((x.to_ascii_uppercase() as u32) ^ 0x40)
+            }
+            _ => {
+                out.push('\\');
+                out.push(e);
+                continue;
+            }
+        };
+        match ch {
+            Some('\0') | None => break,
+            Some(ch) => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod ansi_c_tests {
+    use super::ansi_c_unescape as u;
+
+    #[test]
+    fn escapes() {
+        assert_eq!(u(r"a\tb\n"), "a\tb\n");
+        assert_eq!(u(r"\x41\101\u00e9\U0001F600"), "AA\u{e9}\u{1F600}");
+        assert_eq!(u(r"\'\\\cA\q"), "'\\\x01\\q");
+        assert_eq!(u(r"ab\0cd"), "ab");
     }
 }

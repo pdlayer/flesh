@@ -174,6 +174,8 @@ pub enum RedirOp {
     DupOutput, // >&
     HereDoc,   // << and <<-
     HereString, // <<< (bash)
+    OutputBoth, // &> (bash): stdout and stderr to a file
+    AppendBoth, // &>> (bash)
 }
 
 #[derive(Debug, Clone, Default)]

@@ -55,6 +55,13 @@ impl Shell {
     }
 
     fn apply_one(&mut self, r: &Redirect, saved: &mut SavedFds) -> Result<(), String> {
+        if matches!(r.op, RedirOp::OutputBoth | RedirOp::AppendBoth) {
+            // `&>f` is `>f 2>&1`.
+            let op = if r.op == RedirOp::OutputBoth { RedirOp::Output } else { RedirOp::Append };
+            self.apply_one(&Redirect { fd: Some(1), op, target: r.target.clone() }, saved)?;
+            let one = flesh_syntax::ast::Word { parts: vec![flesh_syntax::ast::WordPart::Literal("1".into())], ..Default::default() };
+            return self.apply_one(&Redirect { fd: Some(2), op: RedirOp::DupOutput, target: one }, saved);
+        }
         let fd = r.fd.unwrap_or(match r.op {
             RedirOp::Input | RedirOp::ReadWrite | RedirOp::DupInput | RedirOp::HereDoc | RedirOp::HereString => 0,
             _ => 1,

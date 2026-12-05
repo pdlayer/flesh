@@ -261,7 +261,7 @@ pub fn generate(sh: &Shell, spec: &mut CompSpec, word: &str, ctx: Option<&Contex
         out.extend(action_words(sh, a, word));
     }
     if let Some(list) = &spec.wordlist {
-        out.extend(list.split_whitespace().filter(|w| w.starts_with(word)).map(str::to_string));
+        out.extend(expand_wordlist(sh, list).into_iter().filter(|w| w.starts_with(word)));
     }
     if let Some(ctx) = ctx {
         if let Some(f) = spec.function.clone() {
@@ -547,4 +547,26 @@ pub fn compopt(sh: &mut Shell, args: &[String]) -> i32 {
     }
     sh.out(&out);
     st
+}
+
+
+/// Expands a `-W` word list the way bash does: quotes, parameter and
+/// command substitution, then splitting on IFS. A list with nothing to
+/// expand is just split, without starting a child.
+fn expand_wordlist(sh: &Shell, list: &str) -> Vec<String> {
+    if !list.contains(['$', '\'', '"', '`', '\\']) {
+        let ifs = sh.ifs();
+        return list.split(|c| ifs.contains(c)).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    }
+    let src = format!("set -- {}", list);
+    let text = sh.run_detached(3, |c| {
+        c.run_source(&src);
+        let mut out = String::new();
+        for p in &c.positional {
+            out.push_str(p);
+            out.push('\0');
+        }
+        c.out(&out);
+    });
+    text.split('\0').filter(|w| !w.is_empty()).map(str::to_string).collect()
 }

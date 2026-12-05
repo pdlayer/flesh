@@ -63,6 +63,7 @@ pub struct Options {
     pub subst: bool,
     pub procsubst: bool,
     pub arithfor: bool,
+    pub ampredir: bool,
     pub interactive: bool,
     // `shopt` options.
     pub extglob: bool,
@@ -107,6 +108,7 @@ pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
     ("subst", None),
     ("procsubst", None),
     ("arithfor", None),
+    ("ampredir", None),
 ];
 
 /// Options for `shopt` that change how flesh behaves.
@@ -142,7 +144,7 @@ pub const SHOPT_COMPAT: &[(&str, bool)] = &[
 
 /// The options `set -o bash` switches together.
 pub const BASH_FEATURES: &[&str] =
-    &["dbracket", "arrays", "assoc", "local", "source", "brace", "herestring", "subst", "procsubst", "arithfor"];
+    &["dbracket", "arrays", "assoc", "local", "source", "brace", "herestring", "subst", "procsubst", "arithfor", "ampredir"];
 
 impl Options {
     /// Value of a `shopt` option; None for names shopt does not know.
@@ -227,6 +229,7 @@ impl Options {
             "subst" => self.subst,
             "procsubst" => self.procsubst,
             "arithfor" => self.arithfor,
+            "ampredir" => self.ampredir,
             _ => return None,
         })
     }
@@ -254,6 +257,7 @@ impl Options {
             "subst" => &mut self.subst,
             "procsubst" => &mut self.procsubst,
             "arithfor" => &mut self.arithfor,
+            "ampredir" => &mut self.ampredir,
             "allexport" => &mut self.allexport,
             "errexit" => &mut self.errexit,
             "noglob" => &mut self.noglob,
@@ -283,6 +287,7 @@ impl Options {
             procsubst: self.procsubst,
             arithfor: self.arithfor,
             extglob: self.extglob,
+            ampredir: self.ampredir,
         }
     }
 
@@ -743,6 +748,25 @@ impl Shell {
 
     pub fn in_function(&self) -> bool {
         !self.local_frames.is_empty()
+    }
+
+    /// `unset` as bash does it: a variable that is local to a calling
+    /// function (not the running one) has that local removed, so the
+    /// value from the scope outside it shows again and later assignments
+    /// go there. bash-completion passes results back to callers this way.
+    pub fn unset_scoped(&mut self, name: &str) -> Result<(), VarError> {
+        let last = self.local_frames.len();
+        let holder = self.local_frames.iter().rposition(|f| f.iter().any(|(n, _)| n == name));
+        if let Some(i) = holder.filter(|&i| i + 1 < last) {
+            if self.vars.get(name).is_some_and(|v| v.readonly) {
+                return Err(VarError(format!("{}: is read only", name)));
+            }
+            let k = self.local_frames[i].iter().position(|(n, _)| n == name).unwrap_or(0);
+            let (n, saved) = self.local_frames[i].remove(k);
+            self.restore_var(&n, saved);
+            return Ok(());
+        }
+        self.unset_var(name)
     }
 
     pub fn unset_var(&mut self, name: &str) -> Result<(), VarError> {

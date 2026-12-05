@@ -22,3 +22,13 @@ read -r -a parts <<< "p q r"; echo "${#parts[@]} ${parts[1]}"
 printf 'x:y\0rest' | { IFS=: read -r -d '' a b; echo "[$a][$b]"; }
 complete -F f foo; compopt -o nospace foo; compopt foo | grep -c -- '-o nospace'
 compopt -o nospace 2>/dev/null; echo "outside=$?"
+x=$'a\tb\x41\101'; printf '%s\n' "$x"
+echo $'it\'s' "$'kept'"
+case $'\t' in $'\t') echo tab-case;; esac
+g() { echo out; echo err >&2; }
+g &>/dev/null; echo "both=$?"
+up() { unset -v "$1"; eval "$1=\$2"; }
+inner() { local r; up r set-by-inner; }
+outer() { local r=orig; inner; echo "outer sees [$r]"; }
+outer
+sigs=(SIGHUP SIGINT); compgen -W '"${sigs[@]#SIG}"' -- I
