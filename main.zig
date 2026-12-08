@@ -31,6 +31,12 @@ const prompt_mod = @import("prompt.zig");
 
 const Shell = shell.Shell;
 
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = false,
+    .enable_segfault_handler = false,
+    .signal_stack_size = null,
+};
+
 const help_text =
     \\usage: flesh [options] [script [args...]]
     \\       flesh [options] -c command [name [args...]]
@@ -842,12 +848,12 @@ fn runStream(sh: *Shell, fd: i32, interactive: bool) void {
     }
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.c_allocator;
 
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(allocator);
-    var args_it = std.process.Args.Iterator.init(init.minimal.args);
+    var args_it = std.process.Args.Iterator.init(init.args);
     while (args_it.next()) |arg| {
         try argv_list.append(allocator, arg);
     }
