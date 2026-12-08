@@ -85,6 +85,7 @@ pub fn highlightWith(
             .substitution => .substitution,
             .comment => .comment,
             .command => blk: {
+                if (isHistoryDesignator(text)) break :blk .normal;
                 if (try plain(allocator, text)) |name| {
                     defer allocator.free(name);
                     break :blk if (!known.call(known.ctx, name)) .@"error" else .command;
@@ -111,6 +112,11 @@ pub fn highlightWith(
     }
 
     return roles;
+}
+
+fn isHistoryDesignator(word: []const u8) bool {
+    if (word.len < 2 or word[0] != '!') return false;
+    return word[1] != '=' and word[1] != '(';
 }
 
 /// The word with quotes removed, or null if it depends on expansions and
@@ -181,4 +187,13 @@ test "colours commands and errors" {
     defer a.free(roles2);
     try std.testing.expectEqual(Role.keyword, roles2[0]);
     try std.testing.expectEqual(Role.path, roles2[17]);
+
+    const roles3 = try highlightWith(a, "!!", only_echo, .{});
+    defer a.free(roles3);
+    try std.testing.expectEqual(Role.normal, roles3[0]);
+    try std.testing.expectEqual(Role.normal, roles3[1]);
+
+    const roles4 = try highlightWith(a, "! echo hi", only_echo, .{});
+    defer a.free(roles4);
+    try std.testing.expectEqual(Role.keyword, roles4[0]);
 }
