@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", "2.0.1");
+    build_options.addOption([]const u8, "version", "2.1.0");
 
     const root_module = createModule(b, target, optimize, build_options);
     const exe = b.addExecutable(.{
