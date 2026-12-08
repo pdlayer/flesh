@@ -1,0 +1,8 @@
+.{
+    .name = .flesh,
+    .version = "2.0.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{""},
+    .fingerprint = 0xa8c7f7dff42efa65,
+}

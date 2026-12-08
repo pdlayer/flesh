@@ -10,28 +10,38 @@ flesh aims to be two things at once:
   from your history, completions and a configurable prompt, without plugins
   or frameworks.
 
-> Status: **1.0**. flesh runs scripts and interactive sessions
-> with its own line editor, syntax highlighting, shared history with
-> suggestions, a segment prompt, Tab completion and job control. See
-> [What works today](#what-works-today).
+> Status: **2.0**. flesh is written in Zig 0.17.1 and runs scripts and
+> interactive sessions with its own line editor, syntax highlighting,
+> shared history with suggestions, a segment prompt, Tab completion and
+> job control. See [What works today](#what-works-today).
 
 ## Install
 
-You need Rust 1.100 or newer.
+You need Zig 0.17.1 or newer.
 
 ```sh
 git clone https://github.com/pdlayer/flesh
 cd flesh
-cargo build --release
-install -Dm755 target/release/flesh ~/.local/bin/flesh
+zig build -Doptimize=ReleaseSafe
+install -Dm755 zig-out/bin/flesh ~/.local/bin/flesh
 ```
 
-flesh does not depend on glibc. On musl systems the same commands work,
-or build a fully static binary from any Linux system:
+flesh does not depend on glibc: the release binaries are fully static
+musl builds. Build one for any supported Linux architecture from any
+Linux system:
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl
+zig build -Doptimize=ReleaseSmall -Dtarget=aarch64-linux-musl
+zig build -Doptimize=ReleaseSmall -Dtarget=riscv64-linux-musl
+```
+
+Run the unit and differential tests (the latter compare output with the
+system `dash` and `bash`):
+
+```sh
+zig build test
+zig build diff-test
 ```
 
 Try it without changing anything on your system:

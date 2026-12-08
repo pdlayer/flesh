@@ -1,0 +1,76 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", "2.0.0");
+
+    const root_module = createModule(b, target, optimize, build_options);
+    const exe = b.addExecutable(.{
+        .name = "flesh",
+        .root_module = root_module,
+    });
+    if (target.result.ofmt == .elf) {
+        exe.pie = true;
+        exe.link_z_relro = true;
+        exe.link_z_lazy = false;
+    }
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    b.step("run", "Run flesh").dependOn(&run_cmd.step);
+
+    const test_module = createModule(b, target, optimize, build_options);
+    const tests = b.addTest(.{
+        .name = "flesh-test",
+        .root_module = test_module,
+    });
+    const run_tests = b.addRunArtifact(tests);
+    b.step("test", "Run unit tests").dependOn(&run_tests.step);
+
+    const install_tests = b.addInstallArtifact(tests, .{});
+    b.step("test-bin", "Build unit test binary without running").dependOn(&install_tests.step);
+
+    const check_module = createModule(b, target, optimize, build_options);
+    const check_exe = b.addExecutable(.{
+        .name = "flesh",
+        .root_module = check_module,
+    });
+    b.step("check", "Check if flesh compiles").dependOn(&check_exe.step);
+
+    const diff_options = b.addOptions();
+    diff_options.addOption([]const u8, "flesh_bin", "zig-out/bin/flesh");
+
+    const diff_module = b.createModule(.{
+        .root_source_file = b.path("diff_test.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    diff_module.addOptions("diff_options", diff_options);
+    const diff_tests = b.addTest(.{
+        .name = "flesh-diff-test",
+        .root_module = diff_module,
+    });
+    const run_diff_tests = b.addRunArtifact(diff_tests);
+    run_diff_tests.step.dependOn(b.getInstallStep());
+    b.step("diff-test", "Run differential tests against dash and bash").dependOn(&run_diff_tests.step);
+}
+
+fn createModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Step.Options,
+) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addOptions("build_options", build_options);
+    return mod;
+}
