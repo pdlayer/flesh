@@ -502,7 +502,7 @@ pub const Editor = struct {
             .end => st.cursor = lineEnd(st.buf.items, st.cursor),
             .ctrl_left => st.cursor = wordLeft(st.buf.items, st.cursor, isWord),
             .ctrl_right => st.cursor = wordRight(st.buf.items, st.cursor, isWord),
-            .alt_backspace => {
+            .alt_backspace, .ctrl_backspace => {
                 const start = wordLeft(st.buf.items, st.cursor, isWord);
                 try self.setKill(st.buf.items[start..st.cursor]);
                 removeRange(&st.buf, start, st.cursor);
@@ -582,7 +582,7 @@ pub const Editor = struct {
         var iter: usize = 0;
         while (iter < count) : (iter += 1) {
             p = switch (key) {
-                .left, .backspace => p -| 1,
+                .left, .backspace, .ctrl_backspace => p -| 1,
                 .right => @min(p + 1, n),
                 .home => lineStart(buf, p),
                 .end => lineEnd(buf, p),
@@ -846,6 +846,10 @@ pub const Editor = struct {
             },
             .backspace => {
                 popUtf8Char(&s.query);
+                requery = true;
+            },
+            .ctrl_backspace => {
+                popUtf8Word(&s.query);
                 requery = true;
             },
             .ctrl => |c| switch (c) {
@@ -1792,6 +1796,11 @@ fn popUtf8Char(buf: *std.ArrayList(u8)) void {
     var i = buf.items.len - 1;
     while (i > 0 and (buf.items[i] & 0xc0) == 0x80) : (i -= 1) {}
     buf.shrinkRetainingCapacity(i);
+}
+
+fn popUtf8Word(buf: *std.ArrayList(u8)) void {
+    while (buf.items.len > 0 and std.ascii.isWhitespace(buf.items[buf.items.len - 1])) popUtf8Char(buf);
+    while (buf.items.len > 0 and !std.ascii.isWhitespace(buf.items[buf.items.len - 1])) popUtf8Char(buf);
 }
 
 fn appendFmt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) !void {

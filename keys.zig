@@ -13,6 +13,7 @@ pub const Key = union(enum) {
     tab,
     back_tab,
     backspace,
+    ctrl_backspace,
     alt_backspace,
     delete,
     left,
@@ -133,7 +134,8 @@ pub const KeyReader = struct {
             0x1b => try self.escape(),
             '\r', '\n' => .enter,
             '\t' => .tab,
-            0x7f, 0x08 => .backspace,
+            0x7f => .backspace,
+            0x08 => .ctrl_backspace,
             0x01...0x07, 0x0b, 0x0c, 0x0e...0x1a => .{ .ctrl = 'a' + b - 1 },
             0x1c...0x1f => .{ .ctrl = '\\' + b - 0x1c },
             0x00 => .{ .ctrl = ' ' },
@@ -205,7 +207,20 @@ pub const KeyReader = struct {
             'H' => .home,
             'F' => .end,
             'Z' => .back_tab,
+            'u' => blk: {
+                if (mods == 5 and (std.mem.eql(u8, first, "127") or std.mem.eql(u8, first, "8"))) break :blk .ctrl_backspace;
+                break :blk .unknown;
+            },
             '~' => blk: {
+                if (std.mem.eql(u8, first, "27")) {
+                    var it = std.mem.splitScalar(u8, params, ';');
+                    _ = it.next();
+                    const m = it.next() orelse "";
+                    const code = it.next() orelse "";
+                    const mval = std.fmt.parseInt(u32, m, 10) catch 1;
+                    if (mval == 5 and (std.mem.eql(u8, code, "127") or std.mem.eql(u8, code, "8"))) break :blk .ctrl_backspace;
+                    break :blk .unknown;
+                }
                 if (std.mem.eql(u8, first, "1") or std.mem.eql(u8, first, "7")) break :blk .home;
                 if (std.mem.eql(u8, first, "4") or std.mem.eql(u8, first, "8")) break :blk .end;
                 if (std.mem.eql(u8, first, "2")) break :blk .insert;

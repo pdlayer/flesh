@@ -235,6 +235,29 @@ fn recordHistory(sh: *Shell, line_in: []const u8, cwd: []const u8, started_ms: i
     };
 }
 
+const ExpandedLine = union(enum) {
+    unchanged,
+    expanded: []u8,
+    not_found: []const u8,
+};
+
+fn expandHistory(sh: *Shell, line: []const u8) ExpandedLine {
+    if (!sh.opts.interactive or sh.opts.posix) return .unchanged;
+    if (std.mem.indexOfScalar(u8, line, '!') == null) return .unchanged;
+    const h = if (sh.history) |*hh| hh else return .unchanged;
+    const res = h.expand(sh.allocator, line) catch return .unchanged;
+    switch (res) {
+        .not_found => |tok| return .{ .not_found = tok },
+        .expanded => |s| {
+            if (std.mem.eql(u8, s, line)) {
+                sh.allocator.free(s);
+                return .unchanged;
+            }
+            return .{ .expanded = s };
+        },
+    }
+}
+
 fn quoteSingle(a: std.mem.Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -716,12 +739,30 @@ fn runEditor(sh: *Shell) void {
         switch (result) {
             .line => |line| {
                 defer a.free(line);
+                const res = expandHistory(sh, line);
+                const cmd = switch (res) {
+                    .unchanged => line,
+                    .expanded => |s| blk: {
+                        sys.writeAll(2, s) catch {};
+                        sys.writeAll(2, "\n") catch {};
+                        break :blk s;
+                    },
+                    .not_found => |tok| {
+                        sh.errPrint("{s}: event not found", .{tok});
+                        sh.status = 1;
+                        continue;
+                    },
+                };
+                defer switch (res) {
+                    .expanded => |s| a.free(s),
+                    else => {},
+                };
                 const cwd = a.dupe(u8, sh.getVarSlice("PWD") orelse "") catch &.{};
                 defer if (cwd.len > 0) a.free(cwd);
                 const started = monoMs();
-                const go_on = runLine(sh, line, &warned);
+                const go_on = runLine(sh, cmd, &warned);
                 repl.last_ms = @intCast(@max(monoMs() - started, 0));
-                recordHistory(sh, line, cwd, started);
+                recordHistory(sh, cmd, cwd, started);
                 if (!go_on) return;
             },
             .interrupted => sh.status = 130,
@@ -782,6 +823,24 @@ fn runStream(sh: *Shell, fd: i32, interactive: bool) void {
                 break;
             },
             .line => {},
+        }
+
+        switch (expandHistory(sh, partial.items)) {
+            .unchanged => {},
+            .expanded => |s| {
+                defer sh.allocator.free(s);
+                sys.writeAll(2, s) catch {};
+                sys.writeAll(2, "\n") catch {};
+                partial.clearRetainingCapacity();
+                partial.appendSlice(sh.allocator, s) catch break;
+            },
+            .not_found => |tok| {
+                sh.errPrint("{s}: event not found", .{tok});
+                sh.status = 1;
+                buf.clearRetainingCapacity();
+                partial.clearRetainingCapacity();
+                continue;
+            },
         }
 
         if (sh.opts.verbose) sys.writeAll(2, partial.items) catch {};

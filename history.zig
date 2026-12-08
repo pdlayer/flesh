@@ -416,6 +416,163 @@ pub const History = struct {
         }
         return null;
     }
+    fn eventWords(cmd: []const u8) std.mem.TokenIterator(u8, .any) {
+        return std.mem.tokenizeAny(u8, cmd, " \t\n");
+    }
+
+    pub fn expand(self: *const History, allocator: std.mem.Allocator, line: []const u8) error{OutOfMemory}!ExpandResult {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        const cmds = self.commands.items;
+        const last = if (cmds.len > 0) cmds[cmds.len - 1] else "";
+
+        var in_single = false;
+        var in_double = false;
+        var i: usize = 0;
+        while (i < line.len) {
+            const c = line[i];
+            if (c == '\\' and !in_single and i + 1 < line.len) {
+                try out.append(allocator, '\\');
+                try out.append(allocator, line[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (c == '\'' and !in_double) {
+                in_single = !in_single;
+                try out.append(allocator, c);
+                i += 1;
+                continue;
+            }
+            if (c == '"' and !in_single) {
+                in_double = !in_double;
+                try out.append(allocator, c);
+                i += 1;
+                continue;
+            }
+            if (c != '!' or in_single) {
+                try out.append(allocator, c);
+                i += 1;
+                continue;
+            }
+            if (i + 1 >= line.len) {
+                try out.append(allocator, '!');
+                i += 1;
+                continue;
+            }
+            const n = line[i + 1];
+            switch (n) {
+                ' ', '\t', '\n', '=', '(' => {
+                    try out.append(allocator, '!');
+                    i += 1;
+                },
+                '!' => {
+                    if (last.len == 0) {
+                        out.deinit(allocator);
+                        return .{ .not_found = line[i .. i + 2] };
+                    }
+                    try out.appendSlice(allocator, last);
+                    i += 2;
+                },
+                '$', '^' => {
+                    if (last.len == 0) {
+                        out.deinit(allocator);
+                        return .{ .not_found = line[i .. i + 2] };
+                    }
+                    var it = eventWords(last);
+                    var word: []const u8 = it.next() orelse "";
+                    if (n == '$') {
+                        while (it.next()) |w| word = w;
+                    } else if (it.next()) |w| {
+                        word = w;
+                    }
+                    try out.appendSlice(allocator, word);
+                    i += 2;
+                },
+                '*' => {
+                    var it = eventWords(last);
+                    _ = it.next();
+                    var first = true;
+                    while (it.next()) |w| {
+                        if (!first) try out.append(allocator, ' ');
+                        first = false;
+                        try out.appendSlice(allocator, w);
+                    }
+                    i += 2;
+                },
+                '-' => {
+                    var j = i + 2;
+                    while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
+                    const num = std.fmt.parseInt(usize, line[i + 2 .. j], 10) catch 0;
+                    if (num == 0 or num > cmds.len) {
+                        out.deinit(allocator);
+                        return .{ .not_found = line[i..j] };
+                    }
+                    try out.appendSlice(allocator, cmds[cmds.len - num]);
+                    i = j;
+                },
+                '?' => {
+                    const close = std.mem.indexOfScalarPos(u8, line, i + 2, '?') orelse {
+                        out.deinit(allocator);
+                        return .{ .not_found = line[i..] };
+                    };
+                    const needle = line[i + 2 .. close];
+                    var found: ?[]const u8 = null;
+                    var k = cmds.len;
+                    while (k > 0) {
+                        k -= 1;
+                        if (std.mem.indexOf(u8, cmds[k], needle) != null) {
+                            found = cmds[k];
+                            break;
+                        }
+                    }
+                    try out.appendSlice(allocator, found orelse {
+                        out.deinit(allocator);
+                        return .{ .not_found = line[i .. close + 1] };
+                    });
+                    i = close + 1;
+                },
+                else => {
+                    var j = i + 1;
+                    if (std.ascii.isDigit(n)) {
+                        while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
+                        const num = std.fmt.parseInt(usize, line[i + 1 .. j], 10) catch 0;
+                        if (num == 0 or num > cmds.len) {
+                            out.deinit(allocator);
+                            return .{ .not_found = line[i..j] };
+                        }
+                        try out.appendSlice(allocator, cmds[num - 1]);
+                    } else {
+                        while (j < line.len) : (j += 1) {
+                            const d = line[j];
+                            if (d == ':' or d == '=' or d == '(' or d == ' ' or d == '\t' or d == '\n' or d == '"' or d == '\'') break;
+                        }
+                        const prefix = line[i + 1 .. j];
+                        var found: ?[]const u8 = null;
+                        var k = cmds.len;
+                        while (k > 0) {
+                            k -= 1;
+                            if (std.mem.startsWith(u8, cmds[k], prefix)) {
+                                found = cmds[k];
+                                break;
+                            }
+                        }
+                        try out.appendSlice(allocator, found orelse {
+                            out.deinit(allocator);
+                            return .{ .not_found = line[i..j] };
+                        });
+                    }
+                    i = j;
+                },
+            }
+        }
+        return .{ .expanded = try out.toOwnedSlice(allocator) };
+    }
+
+    pub const ExpandResult = union(enum) {
+        expanded: []u8,
+        not_found: []const u8,
+    };
 };
 
 fn fitsCwd(allocator: std.mem.Allocator, cmd: []const u8, cwd: []const u8) !bool {
@@ -1045,4 +1202,53 @@ test "text format" {
     try std.testing.expectEqual(@as(usize, 2), a.commandList().len);
     try std.testing.expectEqualStrings("echo one", a.commandList()[0]);
     try std.testing.expectEqualStrings("echo two", a.commandList()[1]);
+}
+
+test "history expansion" {
+    const a = std.testing.allocator;
+    var h: History = .{
+        .allocator = a,
+        .path = try a.dupe(u8, "/nonexistent/flesh-history"),
+        .format = .binary,
+    };
+    defer h.deinit();
+    for ([_][]const u8{ "echo one", "ls -l /tmp", "echo two three" }) |c| {
+        try h.commands.append(a, try a.dupe(u8, c));
+    }
+
+    const Case = struct { in: []const u8, out: []const u8 };
+    const cases = [_]Case{
+        .{ .in = "!!", .out = "echo two three" },
+        .{ .in = "!!\n", .out = "echo two three\n" },
+        .{ .in = "!$", .out = "three" },
+        .{ .in = "!^", .out = "two" },
+        .{ .in = "!*", .out = "two three" },
+        .{ .in = "!1", .out = "echo one" },
+        .{ .in = "!-2", .out = "ls -l /tmp" },
+        .{ .in = "!ls", .out = "ls -l /tmp" },
+        .{ .in = "!?mp?", .out = "ls -l /tmp" },
+        .{ .in = "echo !! > file", .out = "echo echo two three > file" },
+        .{ .in = "echo '!!'", .out = "echo '!!'" },
+        .{ .in = "echo \"!!\"", .out = "echo \"echo two three\"" },
+        .{ .in = "echo \\!x", .out = "echo \\!x" },
+        .{ .in = "echo \\\\!!", .out = "echo \\\\echo two three" },
+        .{ .in = "echo ! x", .out = "echo ! x" },
+    };
+    for (cases) |c| {
+        const got = try h.expand(a, c.in);
+        switch (got) {
+            .expanded => |s| {
+                defer a.free(s);
+                try std.testing.expectEqualStrings(c.out, s);
+            },
+            .not_found => return error.TestUnexpectedResult,
+        }
+    }
+    switch (try h.expand(a, "!nosuch")) {
+        .expanded => |s| {
+            a.free(s);
+            return error.TestUnexpectedResult;
+        },
+        .not_found => |tok| try std.testing.expectEqualStrings("!nosuch", tok),
+    }
 }

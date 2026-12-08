@@ -103,7 +103,7 @@ flesh has its own line editor with the usual readline keys:
 | `Ctrl+B` `Ctrl+F` / arrows | one character left / right |
 | `Alt+B` `Alt+F` / `Ctrl+Left` `Ctrl+Right` | one word left / right |
 | `Backspace`, `Delete`, `Ctrl+D` | delete a character (`Ctrl+D` on an empty line exits) |
-| `Ctrl+W`, `Alt+Backspace`, `Alt+D` | delete a word |
+| `Ctrl+W`, `Ctrl+Backspace`, `Alt+Backspace`, `Alt+D` | delete a word |
 | `Ctrl+K`, `Ctrl+U` | delete to the end / start of the line |
 | `Ctrl+Y` | paste what was last deleted |
 | `Ctrl+T` | swap two characters |
@@ -156,6 +156,12 @@ their next prompt.
   through matches with `Up` / `Down` / `Ctrl+R`, press `Enter` to run
   the highlighted command, `Tab` or an arrow key to insert it for
   editing, or `Esc` / `Ctrl+G` to cancel.
+- `!!` runs the previous command again. `!n` and `!-n` pick a command by
+  number, `!prefix` the last command starting with `prefix`, and
+  `!?text?` the last one containing `text`. `!$`, `!^` and `!*` reuse the
+  last, first or all words of the previous command, so `sudo !!` or
+  `git add !$` work as in bash. History expansion is off in scripts and
+  in `--posix`; a `!` inside single quotes or escaped as `\!` is literal.
 - Start a command with a space to keep it out of history, for example
   when it contains a password.
 - `history` lists saved commands, `history 20` the last twenty.
