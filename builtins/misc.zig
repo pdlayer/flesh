@@ -229,3 +229,23 @@ fn fmtTimeval(buf: *[32]u8, tv: std.c.timeval) []const u8 {
     const rem: f64 = secs - @as(f64, @floatFromInt(mins)) * 60.0;
     return std.fmt.bufPrint(buf, "{d}m{d:.3}s", .{ mins, rem }) catch "0m0.000s";
 }
+
+test "classify treats pathnames as commands only when executable" {
+    var sh = try Shell.init(std.testing.allocator);
+    defer sh.deinit();
+    const a = std.testing.allocator;
+
+    // A pathname containing a slash is a command only if it is executable,
+    // just like `command -v` and `type` in dash >= 0.5.13. The differential
+    // suite cannot cover this because dash 0.5.12 accepted non-executable
+    // pathnames, so the expectation is pinned here instead.
+    try std.testing.expect((try classify(&sh, a, "/etc/passwd", false)) == null);
+    try std.testing.expect((try classify(&sh, a, "/tmp", false)) == null);
+
+    const k = (try classify(&sh, a, "/bin/sh", false)) orelse return error.TestUnexpectedResult;
+    defer k.deinit(a);
+    switch (k) {
+        .file => {},
+        else => return error.TestUnexpectedResult,
+    }
+}

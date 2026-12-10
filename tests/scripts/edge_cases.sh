@@ -62,9 +62,13 @@ set -- p1 p2
 set -
 echo "set_dash=$#:$*"
 
-# 12. trap single-arg reset & $(trap) in subshell
+# 12. trap single-arg reset; a real subshell resets traps (POSIX 2.12).
+# A command substitution containing only `trap` is explicitly exempt from that
+# rule ("the traps need not be altered"), and dash changed which side of the
+# exemption it implements between 0.5.12 and 0.5.13, so use an explicit
+# subshell to test the mandated behaviour.
 trap 'echo bye' HUP
-sub_traps=$(trap)
+sub_traps=$( (trap) )
 echo "sub_has_hup=$(printf '%s' "$sub_traps" | grep -c HUP)"
 trap HUP
 echo "after_reset=$(trap | grep -c HUP)"
@@ -86,9 +90,12 @@ printf 'zero=[%.0d]\n' 0
 printf 'negprec=[%.*s]\n' -1 hello
 printf -- '-dash\n'
 
-# 15. type rejects non-executable / directory with /
-type /etc/passwd >/dev/null 2>&1 && echo "type_passwd=BAD" || echo "type_passwd=ok"
-type /tmp >/dev/null 2>&1 && echo "type_tmp=BAD" || echo "type_tmp=ok"
+# 15. type resolves builtins and rejects names that are not commands.
+# Pathnames that exist but are not executable are covered by a unit test
+# instead: dash 0.5.12 accepted them and 0.5.13 fixed that, so the result is
+# not stable across the dash versions found on CI runners.
+type cd >/dev/null 2>&1 && echo "type_builtin=ok" || echo "type_builtin=BAD"
+type nosuch_flesh_cmd_xyz >/dev/null 2>&1 && echo "type_missing=BAD" || echo "type_missing=ok"
 
 # 16. FOO=bar command env exports FOO
 unset TMPFOO
