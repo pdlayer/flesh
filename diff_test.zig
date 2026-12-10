@@ -178,6 +178,36 @@ test "bash scripts match bash" {
     try runDiffSuite(std.testing.allocator, std.testing.io, "bash", "bash", &.{"--bash"});
 }
 
+test "new command-line flags and help" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    {
+        const out = try runShell(allocator, io, &.{ diff_options.flesh_bin, "--norc", "-c", "echo ok" });
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), out.code);
+        try std.testing.expectEqualStrings("ok\n", out.stdout);
+    }
+    {
+        const out = try runShell(allocator, io, &.{ diff_options.flesh_bin, "--rcfile", "/nonexistent", "-c", "echo ok" });
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), out.code);
+        try std.testing.expectEqualStrings("ok\n", out.stdout);
+    }
+    {
+        const out = try runShell(allocator, io, &.{ diff_options.flesh_bin, "-c", "help cd" });
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), out.code);
+        try std.testing.expect(std.mem.indexOf(u8, out.stdout, "change the current directory") != null);
+    }
+    {
+        const out = try runShell(allocator, io, &.{ diff_options.flesh_bin, "--bash", "-c", "exec {fd}>/dev/null; [[ $fd -ge 10 ]] && echo fd" });
+        defer out.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), out.code);
+        try std.testing.expectEqualStrings("fd\n", out.stdout);
+    }
+}
+
 test "autocd changes directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

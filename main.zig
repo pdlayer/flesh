@@ -49,6 +49,9 @@ const help_text =
     \\  -l, --login  run as a login shell (read /etc/profile and ~/.profile)
     \\  --posix      strict POSIX mode (also when started as `sh`)
     \\  --bash       turn on all bash extensions (same as `set -o bash`)
+    \\  --norc       do not read ~/.fleshrc
+    \\  --rcfile FILE
+    \\               read FILE instead of ~/.fleshrc
     \\  --dump-history [file]
     \\               print the history log record by record
     \\  --version    print the version
@@ -63,6 +66,8 @@ const Args = struct {
     stdin: bool = false,
     interactive: bool = false,
     login: bool = false,
+    norc: bool = false,
+    rcfile: ?[]const u8 = null,
 };
 
 fn parseArgs(sh: *Shell, argv: []const []const u8) !Args {
@@ -85,6 +90,23 @@ fn parseArgs(sh: *Shell, argv: []const []const u8) !Args {
         }
         if (std.mem.eql(u8, arg, "--bash")) {
             _ = sh.opts.set("bash", true);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--norc")) {
+            a.norc = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--rcfile")) {
+            if (i + 1 >= argv.len) {
+                sh.errMsg("--rcfile: file expected");
+                return error.BadArgs;
+            }
+            i += 1;
+            a.rcfile = argv[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--rcfile=")) {
+            a.rcfile = arg["--rcfile=".len..];
             continue;
         }
         if (std.mem.eql(u8, arg, "--dump-history")) {
@@ -217,14 +239,17 @@ fn recordHistory(sh: *Shell, line_in: []const u8, cwd: []const u8, started_ms: i
     sh.history_line = null;
     defer if (replaced) |r| a.free(r);
     const line = replaced orelse line_in;
+    if (!sh.opts.history) return;
     // A leading space keeps a command out of history, as in other shells.
     if ((line.len > 0 and line[0] == ' ') or std.mem.trim(u8, line, " \t\r\n").len == 0) return;
 
     const h = if (sh.history) |*hh| hh else return;
+    const cmd = std.mem.trimEnd(u8, line, " \t\r\n");
+    if (historyIgnored(sh, h, cmd)) return;
     const elapsed = monoMs() - started_ms;
     const duration: u32 = @intCast(@min(@max(elapsed, 0), std.math.maxInt(u32)));
     h.add(
-        std.mem.trimEnd(u8, line, " \t\r\n"),
+        cmd,
         cwd,
         wallTime(),
         duration,
@@ -233,6 +258,43 @@ fn recordHistory(sh: *Shell, line_in: []const u8, cwd: []const u8, started_ms: i
     ) catch |e| {
         sh.errPrint("history: {s}", .{@errorName(e)});
     };
+    if (sh.getVarSlice("HISTSIZE")) |sv| {
+        if (std.fmt.parseInt(usize, sv, 10)) |n| {
+            h.trimTo(n);
+        } else |_| {}
+    }
+}
+
+fn historyIgnored(sh: *Shell, h: *history.History, cmd: []const u8) bool {
+    var ignore_dups = false;
+    if (sh.getVarSlice("HISTCONTROL")) |control| {
+        var it = std.mem.splitScalar(u8, control, ':');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, "ignoredups") or std.mem.eql(u8, part, "ignoreboth") or
+                std.mem.eql(u8, part, "erasedups"))
+            {
+                ignore_dups = true;
+            }
+        }
+    }
+    if (ignore_dups and h.commands.items.len > 0 and
+        std.mem.eql(u8, h.commands.items[h.commands.items.len - 1], cmd))
+    {
+        return true;
+    }
+    if (sh.getVarSlice("HISTIGNORE")) |patterns| {
+        var it = std.mem.splitScalar(u8, patterns, ':');
+        while (it.next()) |pat| {
+            if (pat.len == 0) continue;
+            if (std.mem.eql(u8, pat, "&")) {
+                if (h.commands.items.len > 0 and
+                    std.mem.eql(u8, h.commands.items[h.commands.items.len - 1], cmd)) return true;
+                continue;
+            }
+            if (pattern.matches(sh.allocator, pat, cmd)) return true;
+        }
+    }
+    return false;
 }
 
 const ExpandedLine = union(enum) {
@@ -959,7 +1021,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         sys.catchSignal(@backingInt(std.c.SIG.WINCH));
     }
 
-    startup.run(&sh, parsed.login);
+    startup.run(&sh, parsed.login, parsed.norc, parsed.rcfile);
 
     if (parsed.command) |cmd_str| {
         if (parsed.rest.len > 0) {

@@ -37,6 +37,10 @@ pub const AndOrOp = enum {
 
 pub const Pipeline = struct {
     negated: bool = false,
+    /// `time pipeline`: print elapsed/user/sys after it finishes.
+    timed: bool = false,
+    /// `time -p`: use the POSIX format instead of TIMEFORMAT.
+    timed_posix: bool = false,
     commands: []Command = &.{},
     /// For each pipe between `commands[i]` and `commands[i + 1]`, true for
     /// `|&` (pipe both stdout and stderr, bash) and false for `|`.
@@ -108,6 +112,12 @@ pub const CompoundCommand = union(enum) {
         words: ?[]Word = null,
         body: Program,
     },
+    /// `select name [in words]; do ...; done` (bash/ksh).
+    select: struct {
+        @"var": []const u8,
+        words: ?[]Word = null,
+        body: Program,
+    },
     case: struct {
         word: Word,
         arms: []CaseArm,
@@ -159,6 +169,8 @@ pub const CaseEnd = enum {
 
 pub const Redirect = struct {
     fd: ?i32 = null,
+    /// `{name}>file`: allocate a descriptor and store its number in `name`.
+    fd_var: ?[]const u8 = null,
     op: RedirOp,
     /// For here-documents this is the body, not the delimiter.
     target: Word,
@@ -230,6 +242,12 @@ pub const ReplaceMode = enum {
 pub const ParamOp = union(enum) {
     plain,
     length,
+    /// A `${...}` whose operator this shell does not understand. The syntax
+    /// is kept in the tree so the parser can continue; the error is raised
+    /// only if the expansion is actually performed (see expand.zig). This
+    /// matches bash and dash, and lets files with foreign-shell syntax in
+    /// dead branches load.
+    invalid: []const u8,
     default: struct { null_check: bool, word: Word },
     assign: struct { null_check: bool, word: Word },
     @"error": struct { null_check: bool, word: Word },
@@ -350,6 +368,7 @@ fn cloneRedirects(a: std.mem.Allocator, xs: []const Redirect) std.mem.Allocator.
     for (xs, 0..) |r, i| {
         out[i] = .{
             .fd = r.fd,
+            .fd_var = if (r.fd_var) |v| try a.dupe(u8, v) else null,
             .op = r.op,
             .target = try cloneWord(a, r.target),
         };
@@ -402,6 +421,7 @@ fn cloneParam(a: std.mem.Allocator, p: Param) std.mem.Allocator.Error!Param {
             .plain => .plain,
             .length => .length,
             .keys => .keys,
+            .invalid => |s| .{ .invalid = try a.dupe(u8, s) },
             .case_conv => |cc| .{ .case_conv = cc },
             .transform => |t| .{ .transform = t },
             .default => |d| .{ .default = .{ .null_check = d.null_check, .word = try cloneWord(a, d.word) } },
@@ -448,6 +468,11 @@ fn cloneCompound(a: std.mem.Allocator, cc: CompoundCommand) std.mem.Allocator.Er
             .body = try cloneProgram(a, lp.body),
         } },
         .@"for" => |f| .{ .@"for" = .{
+            .@"var" = try a.dupe(u8, f.@"var"),
+            .words = if (f.words) |ws| try cloneWords(a, ws) else null,
+            .body = try cloneProgram(a, f.body),
+        } },
+        .select => |f| .{ .select = .{
             .@"var" = try a.dupe(u8, f.@"var"),
             .words = if (f.words) |ws| try cloneWords(a, ws) else null,
             .body = try cloneProgram(a, f.body),

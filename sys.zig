@@ -182,6 +182,26 @@ pub fn tryWaitAny() ?WaitResult {
     return null;
 }
 
+/// Blocks until any child exits, like `wait -n`.
+pub fn waitAny() ?WaitResult {
+    var status: c_int = 0;
+    while (true) {
+        const r = std.c.waitpid(-1, &status, 0);
+        if (r < 0) {
+            if (posix.errno(r) == .INTR) continue;
+            return null;
+        }
+        return .{ .pid = r, .status = decodeStatus(@bitCast(status)) };
+    }
+}
+
+/// Duplicates `fd` to the lowest free descriptor >= `min`, without CLOEXEC.
+pub fn dupToAtLeast(fd: i32, min: i32) ?i32 {
+    const n = std.c.fcntl(fd, std.c.F.DUPFD, min);
+    if (n < 0) return null;
+    return n;
+}
+
 pub fn waitpidRaw(pid: i32, flags: u32) ?struct { pid: i32, raw_status: u32 } {
     var status: c_int = 0;
     while (true) {
@@ -434,6 +454,41 @@ pub const signals = [_]SigEntry{
     .{ .name = "PWR", .num = @backingInt(std.c.SIG.PWR) },
     .{ .name = "SYS", .num = @backingInt(std.c.SIG.SYS) },
 };
+
+pub fn realtimeSec() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+    return @intCast(ts.sec);
+}
+
+pub fn realtimeMicros() struct { sec: i64, usec: i64 } {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+    return .{ .sec = @intCast(ts.sec), .usec = @intCast(@divTrunc(@as(i64, ts.nsec), 1000)) };
+}
+
+/// Nanoseconds from a monotonic clock, for measuring command duration.
+pub fn monotonicNanos() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+}
+
+/// A random 32-bit value for `$RANDOM` and `$SRANDOM`.
+pub fn randomU32() u32 {
+    var buf: [4]u8 = undefined;
+    const rc = std.os.linux.getrandom(&buf, buf.len, 0);
+    if (@as(isize, @bitCast(rc)) == 4) {
+        return std.mem.readInt(u32, &buf, .little);
+    }
+    // The syscall is unavailable on very old kernels: mix the clock and pid
+    // rather than returning a constant.
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    const mixed: u64 = @as(u64, @intCast(ts.nsec)) *% 6364136223846793005 +%
+        @as(u64, @intCast(getpid()));
+    return @truncate(mixed >> 16);
+}
 
 pub fn realtimeRange() struct { lo: i32, hi: i32 } {
     return .{ .lo = __libc_current_sigrtmin(), .hi = __libc_current_sigrtmax() };

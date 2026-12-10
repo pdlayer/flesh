@@ -80,7 +80,7 @@ pub const Token = struct {
 };
 
 const reserved_words = [_][]const u8{
-    "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until", "for", "{", "}", "!",
+    "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until", "for", "select", "{", "}", "!",
 };
 
 const AliasGuard = struct {
@@ -475,23 +475,43 @@ pub const Parser = struct {
             negated = !negated;
             try self.skipBlanks();
         }
-        var commands: std.ArrayList(Command) = .empty;
-        try commands.append(self.arena, try self.parseCommand());
-        var pipe_stderr: std.ArrayList(bool) = .empty;
-        while (true) {
+        var timed = false;
+        var timed_posix = false;
+        if (self.wordAt("time")) {
+            try self.consume(4, .keyword);
+            timed = true;
             try self.skipBlanks();
-            if (self.peek() == '|' and self.peekAt(1) != '|') {
-                const both = self.features.ampredir and self.peekAt(1) == '&';
-                try self.consume(if (both) 2 else 1, .operator);
-                try self.skipSpaceAndNewlines();
-                try pipe_stderr.append(self.arena, both);
-                try commands.append(self.arena, try self.parseCommand());
-            } else {
-                break;
+            if (self.startsWith("-p") and isDelim(self.peekAt(2))) {
+                try self.consume(2, .operator);
+                timed_posix = true;
+                try self.skipBlanks();
+            }
+        }
+        var commands: std.ArrayList(Command) = .empty;
+        var pipe_stderr: std.ArrayList(bool) = .empty;
+        const empty_time = timed and (self.atEnd() or blk: {
+            const c = self.peek() orelse break :blk true;
+            break :blk c == '\n' or c == ';' or c == '&' or c == ')' or c == '}';
+        });
+        if (!empty_time) {
+            try commands.append(self.arena, try self.parseCommand());
+            while (true) {
+                try self.skipBlanks();
+                if (self.peek() == '|' and self.peekAt(1) != '|') {
+                    const both = self.features.ampredir and self.peekAt(1) == '&';
+                    try self.consume(if (both) 2 else 1, .operator);
+                    try self.skipSpaceAndNewlines();
+                    try pipe_stderr.append(self.arena, both);
+                    try commands.append(self.arena, try self.parseCommand());
+                } else {
+                    break;
+                }
             }
         }
         return .{
             .negated = negated,
+            .timed = timed,
+            .timed_posix = timed_posix,
             .commands = try commands.toOwnedSlice(self.arena),
             .pipe_stderr = try pipe_stderr.toOwnedSlice(self.arena),
         };
@@ -622,6 +642,8 @@ pub const Parser = struct {
             cc.* = try self.parseLoop(.until);
         } else if (std.mem.eql(u8, kw, "for")) {
             cc.* = try self.parseFor();
+        } else if (std.mem.eql(u8, kw, "select")) {
+            cc.* = try self.parseSelect();
         } else if (std.mem.eql(u8, kw, "case")) {
             cc.* = try self.parseCase();
         } else {
@@ -679,6 +701,7 @@ pub const Parser = struct {
                     std.mem.eql(u8, r, "while") or
                     std.mem.eql(u8, r, "until") or
                     std.mem.eql(u8, r, "for") or
+                    std.mem.eql(u8, r, "select") or
                     std.mem.eql(u8, r, "case");
             };
         if (!has_parens and !starts_compound) {
@@ -787,6 +810,50 @@ pub const Parser = struct {
         const body = try self.parseList(&.{"done"}, false);
         try self.expectReserved("done");
         return .{ .@"for" = .{ .@"var" = var_name, .words = words, .body = body } };
+    }
+
+    fn parseSelect(self: *Parser) Error!CompoundCommand {
+        try self.consume(6, .keyword);
+        try self.skipBlanks();
+        const start = self.pos;
+        while (self.peek()) |c| {
+            if (c == '_' or std.ascii.isAlphanumeric(c)) {
+                self.pos += 1;
+            } else break;
+        }
+        const var_name = try self.arena.dupe(u8, self.s.items[start..self.pos]);
+        try self.mark(start, self.pos, .assignment);
+        if (!isName(var_name)) {
+            return self.fail("bad select loop variable '{s}'", .{var_name});
+        }
+        try self.skipSpaceAndNewlines();
+        var words: ?[]Word = null;
+        if (self.wordAt("in")) {
+            try self.consume(2, .keyword);
+            var list: std.ArrayList(Word) = .empty;
+            while (true) {
+                try self.skipBlanks();
+                const ch = self.peek() orelse return self.fail("unexpected end of file", .{});
+                if (ch == ';') {
+                    try self.consume(1, .operator);
+                    break;
+                } else if (ch == '\n') {
+                    self.newline();
+                    break;
+                } else {
+                    const w = try self.parseWord();
+                    try self.mark(w.span.start, w.span.end, .argument);
+                    try list.append(self.arena, w);
+                }
+            }
+            words = try list.toOwnedSlice(self.arena);
+        } else {
+            if (self.peek() == ';') self.pos += 1;
+        }
+        try self.expectReserved("do");
+        const body = try self.parseList(&.{"done"}, false);
+        try self.expectReserved("done");
+        return .{ .select = .{ .@"var" = var_name, .words = words, .body = body } };
     }
 
     fn parseCase(self: *Parser) Error!CompoundCommand {
@@ -1440,6 +1507,21 @@ pub const Parser = struct {
 
     fn tryParseRedirect(self: *Parser) Error!?Redirect {
         const save = self.pos;
+        var fd_var: ?[]const u8 = null;
+        if (self.peek() == '{') {
+            var q = self.pos + 1;
+            while (q < self.s.items.len) : (q += 1) {
+                const c = self.s.items[q];
+                if (c == '_' or std.ascii.isAlphanumeric(c)) continue;
+                break;
+            }
+            if (q > self.pos + 1 and q < self.s.items.len and self.s.items[q] == '}' and
+                q + 1 < self.s.items.len and (self.s.items[q + 1] == '<' or self.s.items[q + 1] == '>'))
+            {
+                fd_var = try self.arena.dupe(u8, self.s.items[self.pos + 1 .. q]);
+                self.pos = q + 1;
+            }
+        }
         var p = self.pos;
         while (p < self.s.items.len and std.ascii.isDigit(self.s.items[p])) : (p += 1) {}
         var fd: ?i32 = null;
@@ -1460,7 +1542,7 @@ pub const Parser = struct {
             try self.skipBlanks();
             const target = try self.parseWord();
             try self.mark(target.span.start, target.span.end, .argument);
-            return .{ .fd = null, .op = if (is_append) .append_both else .output_both, .target = target };
+            return .{ .fd = null, .fd_var = fd_var, .op = if (is_append) .append_both else .output_both, .target = target };
         }
         if (self.features.herestring and self.startsWith("<<<")) {
             self.pos += 3;
@@ -1468,7 +1550,7 @@ pub const Parser = struct {
             try self.skipBlanks();
             const target = try self.parseWord();
             try self.mark(target.span.start, target.span.end, .string);
-            return .{ .fd = fd, .op = .here_string, .target = target };
+            return .{ .fd = fd, .fd_var = fd_var, .op = .here_string, .target = target };
         }
 
         const OpSpec = struct { text: []const u8, op: RedirOp };
@@ -1505,7 +1587,7 @@ pub const Parser = struct {
             defer self.gpa.free(delim.text);
             break :blk try self.readHeredoc(delim.text, std.mem.eql(u8, spec.text, "<<-"), delim.quoted);
         } else word;
-        return .{ .fd = fd, .op = spec.op, .target = target };
+        return .{ .fd = fd, .fd_var = fd_var, .op = spec.op, .target = target };
     }
 
     fn readHeredoc(self: *Parser, delim: []const u8, strip_tabs: bool, quoted: bool) Error!Word {
@@ -1992,6 +2074,7 @@ pub const Parser = struct {
     }
 
     fn parseBracedParam(self: *Parser) Error!WordPart {
+        const content_start = self.pos;
         const bash = self.features.arrays or self.features.subst;
         // ${#name} is length; ${#} is positional count.
         if (self.peek() == '#' and self.peekAt(1) != '}' and self.peekAt(1) != null) {
@@ -2016,7 +2099,7 @@ pub const Parser = struct {
             indirect = true;
         }
         const name = try self.readParamName();
-        if (name.len == 0) return self.fail("bad substitution", .{});
+        if (name.len == 0) return self.invalidParam(content_start);
         const index: ?Word = if (self.features.arrays and self.peek() == '[')
             try self.parseSubscript()
         else
@@ -2064,15 +2147,15 @@ pub const Parser = struct {
                     self.pos += 1;
                     const all = self.peek() == ch;
                     if (all) self.pos += 1;
-                    if (self.peek() != '}') return self.fail("bad substitution", .{});
+                    if (self.peek() != '}') return self.invalidParam(content_start);
                     self.pos += 1;
                     return self.makeParam(name, .{ .case_conv = .{ .upper = ch == '^', .all = all } }, index, indirect, all_keys);
                 } else if (ch == '@') {
                     self.pos += 1;
-                    const op_ch = self.peek() orelse return self.fail("bad substitution", .{});
-                    if (op_ch != 'Q' and op_ch != 'U' and op_ch != 'u' and op_ch != 'L') return self.fail("bad substitution", .{});
+                    const op_ch = self.peek() orelse return self.invalidParam(content_start);
+                    if (op_ch != 'Q' and op_ch != 'U' and op_ch != 'u' and op_ch != 'L') return self.invalidParam(content_start);
                     self.pos += 1;
-                    if (self.peek() != '}') return self.fail("bad substitution", .{});
+                    if (self.peek() != '}') return self.invalidParam(content_start);
                     self.pos += 1;
                     return self.makeParam(name, .{ .transform = op_ch }, index, indirect, all_keys);
                 }
@@ -2099,7 +2182,7 @@ pub const Parser = struct {
                 };
             },
             '%', '#' => blk: {
-                if (null_check) return self.fail("bad substitution", .{});
+                if (null_check) return self.invalidParam(content_start);
                 self.pos += 1;
                 const longest = self.peek() == op_ch;
                 if (longest) self.pos += 1;
@@ -2109,9 +2192,27 @@ pub const Parser = struct {
                 else
                     .{ .trim_prefix = .{ .longest = longest, .pattern = pattern } };
             },
-            else => return self.fail("bad substitution", .{}),
+            else => return self.invalidParam(content_start),
         };
         return self.makeParam(name, op, index, indirect, all_keys);
+    }
+
+    /// Consume the rest of a `${...}` whose operator this shell does not
+    /// understand, and remember it for a runtime expansion error.
+    ///
+    /// POSIX makes a bad substitution an expansion error, not a syntax error:
+    /// dash and bash accept it as long as the command containing it never
+    /// runs. Keeping it in the tree lets flesh source files that contain
+    /// foreign-shell snippets in dead branches (bash-completion's argcomplete
+    /// hook is the practical example).
+    fn invalidParam(self: *Parser, content_start: usize) Error!WordPart {
+        _ = try self.parseWordUntil(stopBrace, true);
+        if (self.peek() != '}') return self.fail("unterminated parameter expansion", .{});
+        self.pos += 1;
+        const raw = try self.arena.dupe(u8, self.s.items[content_start - 2 .. self.pos]);
+        const prm = try self.arena.create(Param);
+        prm.* = .{ .name = "", .op = .{ .invalid = raw }, .index = null, .indirect = false };
+        return .{ .param = prm };
     }
 
     fn parseBraceWord(self: *Parser) Error!Word {

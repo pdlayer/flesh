@@ -9,6 +9,27 @@ const shell_mod = @import("../shell.zig");
 const reg = @import("registry.zig");
 const Shell = shell_mod.Shell;
 
+/// `struct tm` is identical on every 64-bit Linux libc we target.
+const Tm = extern struct {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: c_long,
+    tm_zone: ?[*:0]const u8,
+};
+
+extern "c" fn localtime_r(timep: *const c_long, result: *Tm) ?*Tm;
+extern "c" fn strftime(s: [*]u8, max: usize, format: [*:0]const u8, tm: *const Tm) usize;
+extern "c" fn tzset() void;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 /// Interprets backslash escapes. Returns false when `\c` requests stopping output.
 fn unescapeInto(allocator: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u8), octal_needs_zero: bool) !bool {
     var i: usize = 0;
@@ -214,6 +235,27 @@ fn printfInto(sh: *Shell, args: []const []const u8, out: *std.ArrayList(u8)) i32
             const conv = fmt[i];
             i += 1;
 
+            // `%(format)T`: the argument is a time (seconds since the epoch).
+            if (conv == '(') {
+                const close = std.mem.indexOfScalarPos(u8, fmt, i, ')') orelse {
+                    sh.errPrint("printf: {s}: invalid time format", .{fmt});
+                    return 1;
+                };
+                if (close + 1 >= fmt.len or fmt[close + 1] != 'T') {
+                    sh.errPrint("printf: {s}: invalid time format", .{fmt});
+                    return 1;
+                }
+                const fmt_sub = fmt[i..close];
+                i = close + 2;
+                const targ: []const u8 = if (rest.len > 0) blk: {
+                    const a = rest[0];
+                    rest = rest[1..];
+                    break :blk a;
+                } else "";
+                appendTime(sh, out, spec, fmt_sub, targ) catch return 1;
+                continue;
+            }
+
             const arg_s: []const u8 = if (rest.len > 0) blk: {
                 const a = rest[0];
                 rest = rest[1..];
@@ -222,6 +264,12 @@ fn printfInto(sh: *Shell, args: []const []const u8, out: *std.ArrayList(u8)) i32
 
             switch (conv) {
                 's' => appendPadded(sh.allocator, out, spec, arg_s) catch return 1,
+                'q' => {
+                    var q: std.ArrayList(u8) = .empty;
+                    defer q.deinit(sh.allocator);
+                    appendShellQuoted(sh.allocator, &q, arg_s) catch return 1;
+                    appendPadded(sh.allocator, out, spec, q.items) catch return 1;
+                },
                 'b' => {
                     var tmp: std.ArrayList(u8) = .empty;
                     defer tmp.deinit(sh.allocator);
@@ -268,6 +316,102 @@ fn printfInto(sh: *Shell, args: []const []const u8, out: *std.ArrayList(u8)) i32
         if (rest.len == 0 or rest.len == consumed_before) break;
     }
     return st;
+}
+
+fn appendShellQuoted(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    if (s.len == 0) {
+        try out.appendSlice(allocator, "''");
+        return;
+    }
+    var needs_dollar = false;
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) {
+            needs_dollar = true;
+            break;
+        }
+    }
+    if (needs_dollar) {
+        try out.appendSlice(allocator, "$'");
+        for (s) |c| {
+            switch (c) {
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\t' => try out.appendSlice(allocator, "\\t"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\'' => try out.appendSlice(allocator, "\\'"),
+                else => {
+                    if (c < 0x20 or c == 0x7f) {
+                        var obuf: [8]u8 = undefined;
+                        const os = std.fmt.bufPrint(&obuf, "{o}", .{c}) catch "0";
+                        try out.append(allocator, '\\');
+                        try out.appendNTimes(allocator, '0', 3 - @min(os.len, 3));
+                        try out.appendSlice(allocator, os);
+                    } else {
+                        try out.append(allocator, c);
+                    }
+                },
+            }
+        }
+        try out.append(allocator, '\'');
+        return;
+    }
+    // Match bash's %q: leave the characters it considers safe and prefix a
+    // backslash to everything else.
+    const safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#~=:+-./@%_";
+    for (s) |c| {
+        if (std.mem.indexOfScalar(u8, safe, c) == null) {
+            try out.append(allocator, '\\');
+        }
+        try out.append(allocator, c);
+    }
+}
+
+fn appendTime(
+    sh: *Shell,
+    out: *std.ArrayList(u8),
+    spec: FmtSpec,
+    format: []const u8,
+    arg: []const u8,
+) !void {
+    var secs: i64 = sys.realtimeSec();
+    if (arg.len > 0) {
+        if (std.fmt.parseInt(i64, arg, 10)) |n| {
+            if (n >= 0) secs = n;
+        } else |_| {
+            sh.errPrint("printf: {s}: invalid number", .{arg});
+            return error.InvalidTime;
+        }
+    }
+    if (format.len >= 512) {
+        sh.errPrint("printf: time format too long", .{});
+        return error.InvalidTime;
+    }
+    var fmt_buf: [512]u8 = undefined;
+    @memcpy(fmt_buf[0..format.len], format);
+    fmt_buf[format.len] = 0;
+
+    var t: c_long = @intCast(secs);
+    var tm: Tm = undefined;
+    // `TZ` is special in bash: assigning it takes effect without `export`.
+    // libc sees the process environment, which this shell does not update for
+    // ordinary exports, so mirror the variable explicitly before tzset().
+    if (sh.getVarSlice("TZ")) |tz| {
+        var tzbuf: [256]u8 = undefined;
+        if (tz.len < tzbuf.len) {
+            @memcpy(tzbuf[0..tz.len], tz);
+            tzbuf[tz.len] = 0;
+            _ = setenv("TZ", @ptrCast(&tzbuf), 1);
+        }
+    } else {
+        _ = unsetenv("TZ");
+    }
+    tzset();
+    var buf: [1024]u8 = undefined;
+    const n = if (localtime_r(&t, &tm) != null)
+        strftime(&buf, buf.len, @ptrCast(&fmt_buf), &tm)
+    else
+        0;
+    try appendPadded(sh.allocator, out, spec, buf[0..n]);
 }
 
 fn appendPadded(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: FmtSpec, text: []const u8) !void {

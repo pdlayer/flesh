@@ -11,6 +11,62 @@ const keywords = [_][]const u8{
     "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until", "for", "in", "{", "}", "!",
 };
 
+const help_topics = [_]struct { name: []const u8, text: []const u8 }{
+    .{ .name = "cd", .text = "cd [-L|-P] [dir] -- change the current directory" },
+    .{ .name = "echo", .text = "echo [-n] [args...] -- write args to standard output" },
+    .{ .name = "printf", .text = "printf [-v var] format [args...] -- formatted output" },
+    .{ .name = "read", .text = "read [-r] [-p prompt] [-a array] [name...] -- read a line" },
+    .{ .name = "set", .text = "set [-o option] [--] [args...] -- shell options and positional parameters" },
+    .{ .name = "shopt", .text = "shopt [-s|-u] [name...] -- bash-style shell options" },
+    .{ .name = "trap", .text = "trap [-l] [action] [signal...] -- set signal handlers" },
+    .{ .name = "type", .text = "type [-a|-t|-p] name... -- describe how a name would be interpreted" },
+    .{ .name = "history", .text = "history [-c] [n] -- show or clear command history" },
+    .{ .name = "pushd", .text = "pushd [dir] -- push the current directory and change to dir" },
+    .{ .name = "popd", .text = "popd -- return to the directory on top of the stack" },
+    .{ .name = "dirs", .text = "dirs [-c] [-p] -- print the directory stack" },
+    .{ .name = "wait", .text = "wait [-n] [id...] -- wait for background jobs" },
+    .{ .name = "help", .text = "help [builtin...] -- show help for shell builtins" },
+};
+
+pub fn helpCmd(sh: *Shell, args: []const []const u8) i32 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(sh.allocator);
+    if (args.len <= 1) {
+        out.appendSlice(sh.allocator, "flesh builtins:\n") catch return 1;
+        for (help_topics) |t| {
+            out.appendSlice(sh.allocator, "  ") catch return 1;
+            out.appendSlice(sh.allocator, t.name) catch return 1;
+            out.append(sh.allocator, '\n') catch return 1;
+        }
+        out.appendSlice(sh.allocator, "Use `help NAME` for details.\n") catch return 1;
+        _ = sh.writeOut(out.items);
+        return 0;
+    }
+    var st: i32 = 0;
+    for (args[1..]) |name| {
+        var found = false;
+        for (help_topics) |t| {
+            if (std.mem.eql(u8, t.name, name)) {
+                out.appendSlice(sh.allocator, t.text) catch return 1;
+                out.append(sh.allocator, '\n') catch return 1;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (sh.getBuiltin(name) != null) {
+                out.appendSlice(sh.allocator, name) catch return 1;
+                out.appendSlice(sh.allocator, ": shell builtin\n") catch return 1;
+            } else {
+                sh.errPrint("help: no help topics match `{s}'", .{name});
+                st = 1;
+            }
+        }
+    }
+    _ = sh.writeOut(out.items);
+    return st;
+}
+
 const Kind = union(enum) {
     alias: []u8,
     keyword,

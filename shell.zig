@@ -164,6 +164,9 @@ pub const option_names = [_]OptionSpec{
     .{ .name = "procsubst", .flag = null },
     .{ .name = "arithfor", .flag = null },
     .{ .name = "ampredir", .flag = null },
+    .{ .name = "posix", .flag = null },
+    .{ .name = "history", .flag = null },
+    .{ .name = "notify", .flag = null },
 };
 
 pub const shopt_names = [_][]const u8{
@@ -239,6 +242,8 @@ pub const Options = struct {
     globstar: bool = false,
     shopt_other: std.StringHashMapUnmanaged(bool) = .empty,
     posix: bool = false,
+    history: bool = true,
+    notify: bool = false,
 
     pub fn deinit(self: *Options, allocator: std.mem.Allocator) void {
         var it = self.shopt_other.keyIterator();
@@ -360,6 +365,9 @@ pub const Options = struct {
         if (std.mem.eql(u8, name, "procsubst")) return self.procsubst;
         if (std.mem.eql(u8, name, "arithfor")) return self.arithfor;
         if (std.mem.eql(u8, name, "ampredir")) return self.ampredir;
+        if (std.mem.eql(u8, name, "posix")) return self.posix;
+        if (std.mem.eql(u8, name, "history")) return self.history;
+        if (std.mem.eql(u8, name, "notify")) return self.notify;
         return null;
     }
 
@@ -414,6 +422,18 @@ pub const Options = struct {
         }
         if (std.mem.eql(u8, name, "ampredir")) {
             self.ampredir = on;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "posix")) {
+            self.posix = on;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "history")) {
+            self.history = on;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "notify")) {
+            self.notify = on;
             return true;
         }
         if (std.mem.eql(u8, name, "allexport")) {
@@ -694,6 +714,10 @@ pub const Shell = struct {
     lineno: usize = 0,
     report_lines: bool = false,
     shell_pid: i32,
+    /// `$SECONDS` counts from this point; assigning SECONDS moves it.
+    seconds_base: i64 = 0,
+    /// Directories below the current one for `pushd`/`popd`.
+    dirstack: std.ArrayList([]u8) = .empty,
     glob_failed: bool = false,
     history_line: ?[]u8 = null,
     run_depth: u32 = 0,
@@ -707,6 +731,7 @@ pub const Shell = struct {
             .allocator = allocator,
             .arg0 = try allocator.dupe(u8, "flesh"),
             .shell_pid = sys.getpid(),
+            .seconds_base = sys.realtimeSec(),
         };
     }
 
@@ -722,6 +747,8 @@ pub const Shell = struct {
         }
         for (self.positional.items) |p| a.free(p);
         self.positional.deinit(a);
+        for (self.dirstack.items) |d| a.free(d);
+        self.dirstack.deinit(a);
         a.free(self.arg0);
         self.opts.deinit(a);
         for (self.jobs.items) |*j| j.deinit(a);
@@ -1020,6 +1047,10 @@ pub const Shell = struct {
                 self.setLastVarError("{s}: is read only", .{rname});
                 return error.ReadOnly;
             }
+        }
+        if (std.mem.eql(u8, rname, "SECONDS")) {
+            const n = std.fmt.parseInt(i64, value, 10) catch 0;
+            self.seconds_base = sys.realtimeSec() - n;
         }
         const transformed = try self.transformValue(rname, value);
         errdefer self.allocator.free(transformed);

@@ -93,6 +93,36 @@ fn applyOne(sh: *Shell, r: ast.Redirect, saved: *SavedFds, err_out: *?[]u8) Redi
             break :blk try heredocFd(sh, with_nl, err_out);
         },
         .dup_input, .dup_output => {
+            if (r.fd_var) |name| {
+                if (std.mem.eql(u8, text, "-")) {
+                    if (sh.getVarSlice(name)) |v| {
+                        const n = std.fmt.parseInt(i32, v, 10) catch -1;
+                        if (n >= 0) sys.close(n);
+                    }
+                    return;
+                }
+                const n = std.fmt.parseInt(i32, text, 10) catch {
+                    err_out.* = try std.fmt.allocPrint(sh.allocator, "{s}: bad file descriptor", .{text});
+                    return error.RedirectFailed;
+                };
+                if (!sys.fdIsOpen(n)) {
+                    err_out.* = try std.fmt.allocPrint(sh.allocator, "{d}: bad file descriptor", .{n});
+                    return error.RedirectFailed;
+                }
+                const newfd = sys.dupToAtLeast(n, 10) orelse {
+                    err_out.* = try sh.allocator.dupe(u8, sys.strerrorSlice(sys.errnoCode()));
+                    return error.RedirectFailed;
+                };
+                var nbuf: [16]u8 = undefined;
+                const ns = std.fmt.bufPrint(&nbuf, "{d}", .{newfd}) catch "10";
+                sh.setVar(name, ns) catch {
+                    sys.close(newfd);
+                    err_out.* = try std.fmt.allocPrint(sh.allocator, "{s}: cannot allocate descriptor", .{name});
+                    return error.RedirectFailed;
+                };
+                try saved.entries.append(sh.allocator, .{ .fd = newfd, .copy = null });
+                return;
+            }
             if (std.mem.eql(u8, text, "-")) {
                 try saveFd(sh.allocator, saved, fd);
                 sys.close(fd);
@@ -135,6 +165,24 @@ fn applyOne(sh: *Shell, r: ast.Redirect, saved: *SavedFds, err_out: *?[]u8) Redi
             };
         },
     };
+
+    if (r.fd_var) |name| {
+        const n = sys.dupToAtLeast(src, 10) orelse {
+            if (src != fd) sys.close(src);
+            err_out.* = try sh.allocator.dupe(u8, sys.strerrorSlice(sys.errnoCode()));
+            return error.RedirectFailed;
+        };
+        if (src != n) sys.close(src);
+        var nbuf: [16]u8 = undefined;
+        const ns = std.fmt.bufPrint(&nbuf, "{d}", .{n}) catch "10";
+        sh.setVar(name, ns) catch {
+            sys.close(n);
+            err_out.* = try std.fmt.allocPrint(sh.allocator, "{s}: cannot allocate descriptor", .{name});
+            return error.RedirectFailed;
+        };
+        try saved.entries.append(sh.allocator, .{ .fd = n, .copy = null });
+        return;
+    }
 
     try saveFd(sh.allocator, saved, fd);
     if (src != fd) {

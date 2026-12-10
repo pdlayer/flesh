@@ -126,3 +126,10 @@ echo "arith_tern=$(( 1 ? 3 : 4 ))"
 cat <<${EOF}
 heredoc_ok
 ${EOF}
+
+# 22. `time` is a keyword; its output goes to stderr, so only the status is
+# compared by the differential suite.
+time true
+echo "time_status=$?"
+time -p false
+echo "time_p_status=$?"

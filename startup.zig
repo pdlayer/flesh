@@ -68,7 +68,7 @@ fn sourceFile(sh: *Shell, path: []const u8) void {
     sh.flow = .normal;
 }
 
-pub fn run(sh: *Shell, login: bool) void {
+pub fn run(sh: *Shell, login: bool, norc: bool, rcfile: ?[]const u8) void {
     if (login) {
         sourceFile(sh, "/etc/profile");
         if (sh.getVarSlice("HOME")) |h| {
@@ -93,6 +93,14 @@ pub fn run(sh: *Shell, login: bool) void {
         }
     }
     if (sh.opts.posix) return;
+
+    if (rcfile) |p| {
+        sh.opts.bashcomp = true;
+        sourceFile(sh, p);
+        loadBashCompletion(sh);
+        return;
+    }
+    if (norc) return;
 
     const home = sh.getVarSlice("HOME") orelse return;
     if (home.len == 0) return;

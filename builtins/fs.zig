@@ -237,3 +237,132 @@ fn fmtPerm(bits: u32, buf: *[3]u8) []const u8 {
     }
     return buf[0..n];
 }
+
+fn currentDir(sh: *Shell) []const u8 {
+    return sh.getVarSlice("PWD") orelse ".";
+}
+
+fn appendDir(sh: *Shell, out: *std.ArrayList(u8), path: []const u8) void {
+    var text = path;
+    if (sh.getVarSlice("HOME")) |home| {
+        if (home.len > 1 and std.mem.startsWith(u8, path, home) and
+            (path.len == home.len or path[home.len] == '/'))
+        {
+            out.appendSlice(sh.allocator, "~") catch return;
+            text = path[home.len..];
+        }
+    }
+    out.appendSlice(sh.allocator, text) catch {};
+}
+
+fn printDirs(sh: *Shell, per_line: bool, verbose: bool) void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(sh.allocator);
+    if (verbose) {
+        out.appendSlice(sh.allocator, " 0  ") catch {};
+    }
+    appendDir(sh, &out, currentDir(sh));
+    var idx: usize = 0;
+    var i = sh.dirstack.items.len;
+    while (i > 0) {
+        i -= 1;
+        idx += 1;
+        out.append(sh.allocator, if (per_line) '\n' else ' ') catch {};
+        if (verbose) {
+            const line = std.fmt.allocPrint(sh.allocator, "{d: >2}  ", .{idx}) catch return;
+            defer sh.allocator.free(line);
+            out.appendSlice(sh.allocator, line) catch {};
+        }
+        appendDir(sh, &out, sh.dirstack.items[i]);
+    }
+    out.append(sh.allocator, '\n') catch {};
+    _ = sh.writeOut(out.items);
+}
+
+pub fn dirs(sh: *Shell, args: []const []const u8) i32 {
+    var per_line = false;
+    var verbose = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-c")) {
+            for (sh.dirstack.items) |d| sh.allocator.free(d);
+            sh.dirstack.clearRetainingCapacity();
+        } else if (std.mem.eql(u8, a, "-p")) {
+            per_line = true;
+        } else if (std.mem.eql(u8, a, "-v")) {
+            verbose = true;
+            per_line = true;
+        } else if (std.mem.eql(u8, a, "-l")) {
+            // Long form: no home abbreviation is the default here.
+        } else if (std.mem.eql(u8, a, "-0")) {
+            // NUL termination is uncommon; keep newlines.
+        } else {
+            sh.errPrint("dirs: {s}: invalid option", .{a});
+            return 2;
+        }
+    }
+    printDirs(sh, per_line, verbose);
+    return 0;
+}
+
+fn copyCurrent(sh: *Shell) ?[]u8 {
+    return sh.allocator.dupe(u8, currentDir(sh)) catch null;
+}
+
+pub fn pushd(sh: *Shell, args: []const []const u8) i32 {
+    var quiet = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-n")) {
+            quiet = true;
+        } else if (std.mem.eql(u8, args[i], "--")) {
+            i += 1;
+            break;
+        } else break;
+    }
+    if (i >= args.len) {
+        // Swap the current directory with the top of the stack.
+        if (sh.dirstack.items.len == 0) {
+            sh.errMsg("pushd: no other directory");
+            return 1;
+        }
+        const cur = copyCurrent(sh) orelse return 1;
+        const top = sh.dirstack.items[sh.dirstack.items.len - 1];
+        if (cd(sh, &.{ "cd", top }) != 0) {
+            sh.allocator.free(cur);
+            return 1;
+        }
+        sh.allocator.free(top);
+        sh.dirstack.items[sh.dirstack.items.len - 1] = cur;
+    } else {
+        const saved = copyCurrent(sh) orelse return 1;
+        if (cd(sh, &.{ "cd", args[i] }) != 0) {
+            sh.allocator.free(saved);
+            return 1;
+        }
+        sh.dirstack.append(sh.allocator, saved) catch {
+            sh.allocator.free(saved);
+            return 1;
+        };
+    }
+    if (!quiet) printDirs(sh, false, false);
+    return 0;
+}
+
+pub fn popd(sh: *Shell, args: []const []const u8) i32 {
+    var quiet = false;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "-n")) quiet = true;
+    }
+    if (sh.dirstack.items.len == 0) {
+        sh.errMsg("popd: directory stack empty");
+        return 1;
+    }
+    const top = sh.dirstack.items[sh.dirstack.items.len - 1];
+    if (cd(sh, &.{ "cd", top }) != 0) return 1;
+    sh.allocator.free(top);
+    sh.dirstack.items.len -= 1;
+    if (!quiet) printDirs(sh, false, false);
+    return 0;
+}

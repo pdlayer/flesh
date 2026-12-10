@@ -103,7 +103,127 @@ fn setPipestatus(sh: *Shell, statuses: []const i32) void {
     sh.setArray("PIPESTATUS", items, false) catch {};
 }
 
+const TimingSnapshot = struct {
+    ns: i128,
+    user_us: i64,
+    sys_us: i64,
+};
+
+fn timingSnapshot() TimingSnapshot {
+    var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
+    _ = std.c.getrusage(@as(c_int, std.c.rusage.CHILDREN), &ru);
+    return .{
+        .ns = sys.monotonicNanos(),
+        .user_us = @as(i64, @intCast(ru.utime.sec)) * 1_000_000 + @as(i64, @intCast(ru.utime.usec)),
+        .sys_us = @as(i64, @intCast(ru.stime.sec)) * 1_000_000 + @as(i64, @intCast(ru.stime.usec)),
+    };
+}
+
+fn fmtFloat(allocator: std.mem.Allocator, v: f64, prec: usize) ![]u8 {
+    return switch (prec) {
+        0 => std.fmt.allocPrint(allocator, "{d:.0}", .{v}),
+        1 => std.fmt.allocPrint(allocator, "{d:.1}", .{v}),
+        2 => std.fmt.allocPrint(allocator, "{d:.2}", .{v}),
+        3 => std.fmt.allocPrint(allocator, "{d:.3}", .{v}),
+        4 => std.fmt.allocPrint(allocator, "{d:.4}", .{v}),
+        5 => std.fmt.allocPrint(allocator, "{d:.5}", .{v}),
+        else => std.fmt.allocPrint(allocator, "{d:.6}", .{v}),
+    };
+}
+
+fn appendTimeValue(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    seconds: f64,
+    prec: usize,
+    long: bool,
+) !void {
+    if (long) {
+        const total = @max(seconds, 0);
+        const mins: u64 = @intFromFloat(total / 60.0);
+        const rem = total - @as(f64, @floatFromInt(mins)) * 60.0;
+        const s = try fmtFloat(allocator, rem, prec);
+        defer allocator.free(s);
+        const line = try std.fmt.allocPrint(allocator, "{d}m{s}s", .{ mins, s });
+        defer allocator.free(line);
+        try out.appendSlice(allocator, line);
+    } else {
+        const s = try fmtFloat(allocator, @max(seconds, 0), prec);
+        defer allocator.free(s);
+        try out.appendSlice(allocator, s);
+    }
+}
+
+fn printTiming(sh: *Shell, before: TimingSnapshot, after: TimingSnapshot, posix: bool) void {
+    const format = if (posix)
+        "real %2R\nuser %2U\nsys %2S\n"
+    else
+        sh.getVarSlice("TIMEFORMAT") orelse "real\t%3lR\nuser\t%3lU\nsys\t%3lS\n";
+    if (format.len == 0) return;
+    const real = @as(f64, @floatFromInt(after.ns - before.ns)) / 1e9;
+    const user = @as(f64, @floatFromInt(after.user_us - before.user_us)) / 1e6;
+    const sys_time = @as(f64, @floatFromInt(after.sys_us - before.sys_us)) / 1e6;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(sh.allocator);
+    var i: usize = 0;
+    while (i < format.len) {
+        if (format[i] != '%') {
+            out.append(sh.allocator, format[i]) catch return;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i < format.len and format[i] == '%') {
+            out.append(sh.allocator, '%') catch return;
+            i += 1;
+            continue;
+        }
+        var prec: usize = 3;
+        const dstart = i;
+        while (i < format.len and std.ascii.isDigit(format[i])) : (i += 1) {}
+        if (i > dstart) prec = std.fmt.parseInt(usize, format[dstart..i], 10) catch 3;
+        var long = false;
+        if (i < format.len and format[i] == 'l') {
+            long = true;
+            i += 1;
+        }
+        if (i >= format.len) break;
+        const conv = format[i];
+        i += 1;
+        switch (conv) {
+            'R' => appendTimeValue(sh.allocator, &out, real, prec, long) catch return,
+            'U' => appendTimeValue(sh.allocator, &out, user, prec, long) catch return,
+            'S' => appendTimeValue(sh.allocator, &out, sys_time, prec, long) catch return,
+            'P' => {
+                const pct: f64 = if (real > 0) (user + sys_time) / real * 100 else 0;
+                const s = fmtFloat(sh.allocator, pct, 2) catch return;
+                defer sh.allocator.free(s);
+                out.appendSlice(sh.allocator, s) catch return;
+            },
+            else => {
+                out.append(sh.allocator, '%') catch return;
+                out.append(sh.allocator, conv) catch return;
+            },
+        }
+    }
+    sys.writeAll(2, out.items) catch {};
+}
+
 fn runPipeline(sh: *Shell, pl: ast.Pipeline) i32 {
+    if (!pl.timed) return runPipelineInner(sh, pl);
+    const before = timingSnapshot();
+    const st = runPipelineInner(sh, pl);
+    printTiming(sh, before, timingSnapshot(), pl.timed_posix);
+    return st;
+}
+
+fn runPipelineInner(sh: *Shell, pl: ast.Pipeline) i32 {
+    if (pl.commands.len == 0) {
+        // A bare `time` measures nothing and succeeds, like bash.
+        sh.status = 0;
+        return 0;
+    }
     if (pl.negated) sh.errexit_off += 1;
     var st: i32 = if (pl.commands.len == 1) blk: {
         const s = runCommand(sh, pl.commands[0], false);
@@ -326,6 +446,59 @@ fn runCompound(sh: *Shell, cc: ast.CompoundCommand, in_child: bool) i32 {
             sh.loop_depth -= 1;
             return st;
         },
+        .select => |f| {
+            var items: [][]u8 = undefined;
+            if (f.words) |ws| {
+                var eerr: ?[]u8 = null;
+                items = expand.expandWords(sh, sh.allocator, ws, &eerr) catch {
+                    return expansionFailed(sh, eerr);
+                };
+            } else {
+                items = sh.allocator.alloc([]u8, sh.positional.items.len) catch return 1;
+                for (sh.positional.items, 0..) |s, i| {
+                    items[i] = sh.allocator.dupe(u8, s) catch "";
+                }
+            }
+            defer {
+                for (items) |s| sh.allocator.free(s);
+                sh.allocator.free(items);
+            }
+            var menu: std.ArrayList(u8) = .empty;
+            defer menu.deinit(sh.allocator);
+            for (items, 0..) |item, i| {
+                const line = std.fmt.allocPrint(sh.allocator, "{d}) {s}\n", .{ i + 1, item }) catch continue;
+                defer sh.allocator.free(line);
+                menu.appendSlice(sh.allocator, line) catch {};
+            }
+            sys.writeAll(2, menu.items) catch {};
+            const ps3 = sh.getVarSlice("PS3") orelse "#? ";
+            sh.loop_depth += 1;
+            var st: i32 = 0;
+            while (true) {
+                sys.writeAll(2, ps3) catch {};
+                const line = readSelectLine(sh) orelse break;
+                defer sh.allocator.free(line);
+                const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+                var selected: []const u8 = "";
+                if (trimmed.len > 0) {
+                    const n = std.fmt.parseInt(usize, trimmed, 10) catch 0;
+                    if (n >= 1 and n <= items.len) selected = items[n - 1];
+                }
+                sh.setVar(f.@"var", selected) catch {
+                    if (sh.takeLastVarError()) |m| {
+                        defer sh.allocator.free(m);
+                        sh.errMsg(m);
+                    }
+                    st = 1;
+                    break;
+                };
+                st = runProgram(sh, f.body);
+                if (loopControl(sh)) break;
+            }
+            sh.loop_depth -= 1;
+            if (sh.flow == .normal) sh.status = st;
+            return st;
+        },
         .cond => |e| {
             var eerr: ?[]u8 = null;
             const st: i32 = if (bash.evalCond(sh, e, &eerr)) |ok|
@@ -467,6 +640,25 @@ fn loopControl(sh: *Shell) bool {
         },
         .@"return", .exit, .discard => return true,
     }
+}
+
+fn readSelectLine(sh: *Shell) ?[]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var b: [1]u8 = undefined;
+    while (true) {
+        const n = sys.readSome(0, &b) catch break;
+        if (n == 0) break;
+        buf.append(sh.allocator, b[0]) catch break;
+        if (b[0] == '\n') break;
+    }
+    if (buf.items.len == 0) {
+        buf.deinit(sh.allocator);
+        return null;
+    }
+    return buf.toOwnedSlice(sh.allocator) catch {
+        buf.deinit(sh.allocator);
+        return null;
+    };
 }
 
 fn expansionFailed(sh: *Shell, err_msg: ?[]u8) i32 {

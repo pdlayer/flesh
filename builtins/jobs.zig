@@ -183,6 +183,34 @@ pub fn kill(sh: *Shell, args: []const []const u8) i32 {
 }
 
 pub fn wait(sh: *Shell, args: []const []const u8) i32 {
+    var any = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-n")) {
+            any = true;
+        } else if (std.mem.eql(u8, args[i], "--")) {
+            i += 1;
+            break;
+        } else break;
+    }
+    if (any) {
+        if (i >= args.len) {
+            const st = jobs_mod.waitAnyJob(sh) orelse 127;
+            return st;
+        }
+        // `wait -n pid...` waits for one of the listed jobs.
+        for (args[i..]) |a| {
+            if (a.len > 0 and a[0] == '%') {
+                if (jobs_mod.findJob(sh, a)) |idx| return jobs_mod.waitJobIndex(sh, idx) else |_| return 127;
+            }
+            const pid = std.fmt.parseInt(i32, a, 10) catch {
+                sh.errPrint("wait: {s}: not a process id", .{a});
+                return 2;
+            };
+            if (jobs_mod.waitPidJob(sh, pid)) |st| return st;
+        }
+        return 127;
+    }
     if (args.len == 1) {
         jobs_mod.waitAllJobs(sh);
         return 0;
@@ -205,4 +233,55 @@ pub fn wait(sh: *Shell, args: []const []const u8) i32 {
         st = jobs_mod.waitPidJob(sh, pid) orelse 127;
     }
     return st;
+}
+
+pub fn disown(sh: *Shell, args: []const []const u8) i32 {
+    var all = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-a") or std.mem.eql(u8, args[i], "-r")) {
+            all = true;
+        } else if (std.mem.eql(u8, args[i], "-h")) {
+            // The job simply stays in the table without a SIGHUP hook, which
+            // is already how this shell behaves.
+        } else break;
+    }
+    if (all) {
+        for (sh.jobs.items) |*j| j.deinit(sh.allocator);
+        sh.jobs.clearRetainingCapacity();
+        return 0;
+    }
+    if (i >= args.len) {
+        if (sh.jobs.items.len == 0) {
+            sh.errMsg("disown: no current job");
+            return 1;
+        }
+        var removed = sh.jobs.orderedRemove(sh.jobs.items.len - 1);
+        removed.deinit(sh.allocator);
+        return 0;
+    }
+    var st: i32 = 0;
+    for (args[i..]) |a| {
+        const idx = jobs_mod.findJob(sh, a) catch {
+            sh.errPrint("disown: {s}: no such job", .{a});
+            st = 1;
+            continue;
+        };
+        var removed = sh.jobs.orderedRemove(idx);
+        removed.deinit(sh.allocator);
+    }
+    return st;
+}
+
+pub fn suspendCmd(sh: *Shell, args: []const []const u8) i32 {
+    _ = args;
+    if (sh.opts.interactive and sh.opts.get("monitor") != true) {
+        sh.errMsg("suspend: cannot suspend a non-job-control shell");
+        return 1;
+    }
+    sys.killPid(sys.getpid(), @backingInt(std.c.SIG.STOP)) catch {
+        sh.errMsg("suspend: cannot suspend shell");
+        return 1;
+    };
+    return 0;
 }

@@ -87,8 +87,9 @@ The POSIX shell language:
 - `trap` for signals and `EXIT`, `getopts`, aliases
 
 Builtin commands: `:` `.` `[` `alias` `bg` `break` `cd` `command` `continue`
-`color` `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts`
-`fc` `history` `jobs` `kill` `prompt` `complete` `compgen` `compopt` `shopt`, and with bash
+`color` `dirs` `disown` `echo` `eval` `exec` `exit` `export` `false` `fg`
+`getopts` `fc` `help` `history` `jobs` `kill` `popd` `prompt` `pushd`
+`complete` `compgen` `compopt` `shopt` `suspend`, and with bash
 features on `local` `declare` `typeset` `source` `mapfile` `readarray`
 `printf` `pwd` `read` `readonly` `return` `set` `shift` `test` `times` `trap`
 `true` `type` `umask` `unalias` `unset` `wait`.
@@ -410,6 +411,21 @@ completion scripts run, but they change nothing. `shopt -o` works on
 These work in every mode, since they cannot change what a valid POSIX
 script does:
 
+- `select name in words; do ...; done`
+- `time pipeline` and `time -p pipeline`, with `TIMEFORMAT`
+- `$RANDOM`, `$SRANDOM`, `$SECONDS`, `$EPOCHSECONDS`, `$EPOCHREALTIME`
+- `printf %q` and `printf '%(FORMAT)T'` (the argument is epoch seconds;
+  `TZ` is honoured, like in bash)
+- `wait -n`, `disown`, `suspend`
+- `pushd`, `popd` and `dirs`
+- `exec {fd}>file` (and `{fd}>&-`), with the descriptor number in `$fd`
+- `help [builtin...]`
+- `set -o posix`, `set -o history`, `set -o notify`
+- `HISTCONTROL`, `HISTIGNORE` and `HISTSIZE` for interactive history
+- `--norc` and `--rcfile FILE` at the command line
+- a bad `${...}` is an expansion error, not a parse error: foreign-shell
+  syntax in a dead branch or an uncalled function does not stop a script,
+  just as in dash and bash
 - `case` arms may end in `;&` (also run the next arm) or `;;&` (go on
   testing the following patterns)
 - `[[ == ]]` understands extended patterns such as `@(a|b)` even without

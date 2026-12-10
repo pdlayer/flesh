@@ -390,6 +390,48 @@ pub fn waitJobIndex(sh: *Shell, idx: usize) i32 {
     return st;
 }
 
+/// Waits for any one background job, like `wait -n`. Returns null when there
+/// is nothing left to wait for.
+pub fn waitAnyJob(sh: *Shell) ?i32 {
+    var idx: usize = 0;
+    while (idx < sh.jobs.items.len) : (idx += 1) {
+        for (sh.jobs.items[idx].procs.items) |p| {
+            if (p.status) |s| {
+                if (sh.jobs.items[idx].state() == .done) {
+                    var removed = sh.jobs.orderedRemove(idx);
+                    removed.deinit(sh.allocator);
+                }
+                return s;
+            }
+        }
+    }
+    while (true) {
+        const wr = sys.waitAny() orelse return null;
+        var found: ?usize = null;
+        for (sh.jobs.items, 0..) |j, i| {
+            for (j.procs.items) |p| {
+                if (p.pid == wr.pid) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found != null) break;
+        }
+        const i = found orelse continue;
+        for (sh.jobs.items[i].procs.items) |*p| {
+            if (p.pid == wr.pid) {
+                p.stopped = false;
+                p.status = wr.status;
+            }
+        }
+        if (sh.jobs.items[i].state() == .done) {
+            var removed = sh.jobs.orderedRemove(i);
+            removed.deinit(sh.allocator);
+        }
+        return wr.status;
+    }
+}
+
 pub fn waitAllJobs(sh: *Shell) void {
     var pids: std.ArrayList(i32) = .empty;
     defer pids.deinit(sh.allocator);

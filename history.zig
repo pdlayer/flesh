@@ -190,6 +190,19 @@ pub const History = struct {
         }
     }
 
+    /// Keeps at most `n` entries in memory, dropping the oldest. The on-disk
+    /// log is append-only, so old lines stay available to `history`.
+    pub fn trimTo(self: *History, n: usize) void {
+        while (self.entries.items.len > n) {
+            var e = self.entries.orderedRemove(0);
+            e.deinit(self.allocator);
+            if (self.commands.items.len > 0) {
+                const c = self.commands.orderedRemove(0);
+                self.allocator.free(c);
+            }
+        }
+    }
+
     /// Appends a command to the shared file and to this session.
     /// Does not take ownership of `command` or `cwd`.
     pub fn add(

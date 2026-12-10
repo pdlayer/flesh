@@ -370,6 +370,19 @@ pub fn paramValue(sh: *const Shell, allocator: std.mem.Allocator, name: []const 
         if (sh.positional.items.len == 0) return null;
         return try joinSlices(allocator, sh.positional.items, ifsSep(sh));
     }
+    if (std.mem.eql(u8, name, "RANDOM"))
+        return try std.fmt.allocPrint(allocator, "{d}", .{sys.randomU32() & 0x7fff});
+    if (std.mem.eql(u8, name, "SRANDOM"))
+        return try std.fmt.allocPrint(allocator, "{d}", .{sys.randomU32()});
+    if (std.mem.eql(u8, name, "SECONDS"))
+        return try std.fmt.allocPrint(allocator, "{d}", .{@max(sys.realtimeSec() - sh.seconds_base, 0)});
+    if (std.mem.eql(u8, name, "EPOCHSECONDS"))
+        return try std.fmt.allocPrint(allocator, "{d}", .{sys.realtimeSec()});
+    if (std.mem.eql(u8, name, "EPOCHREALTIME")) {
+        const t = sys.realtimeMicros();
+        const usec: u64 = @intCast(@max(t.usec, 0));
+        return try std.fmt.allocPrint(allocator, "{d}.{d:0>6}", .{ t.sec, usec });
+    }
     if (allDigits(name)) {
         const i = std.fmt.parseInt(usize, name, 10) catch return null;
         if (i == 0 or i > sh.positional.items.len) return null;
@@ -429,6 +442,15 @@ fn arithWord(sh: *Shell, allocator: std.mem.Allocator, w: ast.Word, err_out: *?[
 }
 
 fn expandParam(sh: *Shell, allocator: std.mem.Allocator, p: *const ast.Param, quoted: bool, buf: *Buf, err_out: *?[]u8) ExpandError!void {
+    // A `${...}` the parser did not understand is only an error when it is
+    // actually expanded, like in dash and bash.
+    switch (p.op) {
+        .invalid => |raw| {
+            err_out.* = try std.fmt.allocPrint(allocator, "{s}: bad substitution", .{raw});
+            return error.ExpandFailed;
+        },
+        else => {},
+    }
     if (p.indirect) {
         const target = (try paramValue(sh, allocator, p.name)) orelse try allocator.dupe(u8, "");
         defer allocator.free(target);
@@ -650,6 +672,10 @@ fn expandScalar(sh: *Shell, allocator: std.mem.Allocator, p: *const ast.Param, v
     defer if (owned) |o| allocator.free(o);
 
     const out_slice: []const u8 = switch (p.op) {
+        .invalid => |raw| {
+            err_out.* = try std.fmt.allocPrint(allocator, "{s}: bad substitution", .{raw});
+            return error.ExpandFailed;
+        },
         .plain => try requireParam(sh, allocator, p.name, val, err_out),
         .length => blk: {
             const v = try requireParam(sh, allocator, p.name, val, err_out);
