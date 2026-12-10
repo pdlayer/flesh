@@ -26,6 +26,9 @@ jobs:
       - name: Unit tests
         run: zig build test
 
+      - name: Interactive PTY smoke test (glibc, ReleaseSafe)
+        run: zig build smoke-test -Doptimize=ReleaseSafe
+
       - name: Differential tests (dash and bash)
         run: zig build diff-test
 

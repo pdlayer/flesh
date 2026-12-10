@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", "2.1.1");
+    build_options.addOption([]const u8, "version", "2.1.2");
 
     const root_module = createModule(b, target, optimize, build_options);
     const exe = b.addExecutable(.{
@@ -57,6 +57,15 @@ pub fn build(b: *std.Build) void {
     const run_diff_tests = b.addRunArtifact(diff_tests);
     run_diff_tests.step.dependOn(b.getInstallStep());
     b.step("diff-test", "Run differential tests against dash and bash").dependOn(&run_diff_tests.step);
+
+    // The interactive editor is the only code path that puts the terminal in
+    // raw mode, so it is the only place where a libc/kernel termios ABI
+    // mismatch can crash the shell. Unit and differential tests never touch
+    // it; this drives a real PTY and is what catches such regressions.
+    const smoke = b.addSystemCommand(&.{"python3"});
+    smoke.addFileArg(b.path("tests/pty_smoke.py"));
+    smoke.addArtifactArg(exe);
+    b.step("smoke-test", "Run the interactive PTY smoke test").dependOn(&smoke.step);
 }
 
 fn createModule(

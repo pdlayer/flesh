@@ -1,6 +1,6 @@
 .{
     .name = .flesh,
-    .version = "2.1.1",
+    .version = "2.1.2",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{""},

@@ -533,10 +533,18 @@ pub fn tcSetPgrp(fd: i32, pgid: i32) void {
     _ = tcsetpgrp(fd, pgid);
 }
 
+// Use the kernel's TCGETS/TCSETS ioctls directly instead of libc's
+// tcgetattr/tcsetattr. Zig's `posix.termios` is the kernel UAPI layout
+// (NCCS = 19), while glibc's tcgetattr converts to and writes a larger
+// userspace struct (NCCS = 32), overflowing the 44-byte buffer and
+// smashing the stack canary in optimized builds. musl happens to pass the
+// pointer straight to the kernel, which is why only glibc builds crashed.
 pub fn tcGetAttr(fd: i32) ?posix.termios {
-    return posix.tcgetattr(fd) catch null;
+    var t: posix.termios = undefined;
+    if (linux.errno(linux.tcgetattr(fd, &t)) != .SUCCESS) return null;
+    return t;
 }
 
 pub fn tcSetAttr(fd: i32, t: posix.termios) void {
-    posix.tcsetattr(fd, .DRAIN, t) catch {};
+    _ = linux.tcsetattr(fd, .DRAIN, &t);
 }

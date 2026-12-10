@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const posix = std.posix;
+const sys = @import("sys.zig");
 
 pub const keys = @import("keys.zig");
 pub const width = @import("width.zig");
@@ -18,7 +19,7 @@ pub const RawMode = struct {
     saved: posix.termios,
 
     pub fn enable(fd: posix.fd_t) !RawMode {
-        const saved = try posix.tcgetattr(fd);
+        const saved = sys.tcGetAttr(fd) orelse return error.TcGetAttrFailed;
         var raw = saved;
         // Keystrokes arrive one by one and unechoed; Ctrl+C and Ctrl+Z come in as bytes.
         // Output processing stays on so "\n" still means a new line.
@@ -32,12 +33,12 @@ pub const RawMode = struct {
         raw.iflag.ISTRIP = false;
         raw.cc[@backingInt(posix.V.MIN)] = 1;
         raw.cc[@backingInt(posix.V.TIME)] = 0;
-        try posix.tcsetattr(fd, .DRAIN, raw);
+        sys.tcSetAttr(fd, raw);
         return .{ .fd = fd, .saved = saved };
     }
 
     pub fn deinit(self: *const RawMode) void {
-        posix.tcsetattr(self.fd, .DRAIN, self.saved) catch {};
+        sys.tcSetAttr(self.fd, self.saved);
     }
 };
 
