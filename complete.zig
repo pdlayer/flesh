@@ -8,6 +8,7 @@ const sys = @import("sys.zig");
 const shell_mod = @import("shell.zig");
 const editor_mod = @import("editor.zig");
 const comp_builtin = @import("builtins/complete.zig");
+const pattern = @import("pattern.zig");
 
 const Shell = shell_mod.Shell;
 const Candidate = editor_mod.Candidate;
@@ -646,7 +647,7 @@ pub fn complete(
                     items.deinit(allocator);
                 }
                 for (opts) |o| {
-                    if (!std.mem.startsWith(u8, o.opt, word)) continue;
+                    if (!pattern.startsWithFold(o.opt, word)) continue;
                     const suf = if (std.mem.endsWith(u8, o.opt, "=")) "" else " ";
                     try items.append(allocator, .{
                         .insert = try allocator.dupe(u8, o.opt),

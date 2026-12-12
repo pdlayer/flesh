@@ -195,7 +195,8 @@ to inspect another file: `flesh --dump-history /path/to/history`.
 `Tab` completes what you are typing:
 
 - the command name: aliases, functions, builtins and programs in `PATH`
-- file and directory names, with spaces and special characters escaped
+- file and directory names, with spaces and special characters escaped;
+  matching ignores case (`rea` completes `README`, `.FLES` completes `.fleshrc`)
   for you (or kept inside the quotes you opened)
 - `$VARIABLE` and `${VARIABLE` names
 - options of most programs: type `-` or `--` and press `Tab`. flesh reads

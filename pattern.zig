@@ -46,6 +46,14 @@ fn decodeUnits(allocator: std.mem.Allocator, s: []const u8) ![]u32 {
     return try out.toOwnedSlice(allocator);
 }
 
+pub fn startsWithFold(s: []const u8, prefix: []const u8) bool {
+    if (prefix.len > s.len) return false;
+    for (s[0..prefix.len], prefix) |a, b| {
+        if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
+    }
+    return true;
+}
+
 pub fn hasWildcards(pat: []const u8) bool {
     return hasWildcardsWith(pat, false);
 }
@@ -686,4 +694,13 @@ test "wildcards" {
     try std.testing.expect(matches(a, "*a*b*", "xxaxxbxx"));
     try std.testing.expect(matches(a, "", ""));
     try std.testing.expect(matches(a, "[]]", "]"));
+}
+
+test "startsWithFold" {
+    try std.testing.expect(startsWithFold("README.md", "rea"));
+    try std.testing.expect(startsWithFold(".fleshrc", ".FLES"));
+    try std.testing.expect(startsWithFold("ReadMe", "rEaD"));
+    try std.testing.expect(!startsWithFold("README", "readx"));
+    try std.testing.expect(!startsWithFold("ab", "abc"));
+    try std.testing.expect(startsWithFold("abc", ""));
 }

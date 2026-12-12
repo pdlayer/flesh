@@ -93,7 +93,7 @@ pub fn pathCommands(sh: *const Shell, allocator: std.mem.Allocator, prefix: []co
         while (std.c.readdir(d)) |ent| {
             const name_z: [*:0]const u8 = @ptrCast(&ent.name);
             const name = std.mem.span(name_z);
-            if (!std.mem.startsWith(u8, name, prefix)) continue;
+            if (!pattern.startsWithFold(name, prefix)) continue;
             const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name });
             defer allocator.free(full);
             if (sys.isExecutable(allocator, full)) {
@@ -127,7 +127,7 @@ pub fn paths(sh: *const Shell, allocator: std.mem.Allocator, word: []const u8, d
         const name_z: [*:0]const u8 = @ptrCast(&ent.name);
         const name = std.mem.span(name_z);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (!std.mem.startsWith(u8, name, name_prefix)) continue;
+        if (!pattern.startsWithFold(name, name_prefix)) continue;
         if (name.len > 0 and name[0] == '.' and (name_prefix.len == 0 or name_prefix[0] != '.')) continue;
         if (dirs_only) {
             const full = try std.fmt.allocPrint(allocator, "{s}{s}", .{ real_dir, name });
@@ -182,48 +182,48 @@ pub fn actionWords(sh: *const Shell, allocator: std.mem.Allocator, action: []con
 
     if (std.mem.eql(u8, action, "alias")) {
         var it = sh.aliases.keyIterator();
-        while (it.next()) |k| if (std.mem.startsWith(u8, k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
+        while (it.next()) |k| if (pattern.startsWithFold(k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
     } else if (std.mem.eql(u8, action, "builtin") or std.mem.eql(u8, action, "enabled") or std.mem.eql(u8, action, "helptopic")) {
         var it = sh.builtins.keyIterator();
-        while (it.next()) |k| if (std.mem.startsWith(u8, k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
+        while (it.next()) |k| if (pattern.startsWithFold(k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
     } else if (std.mem.eql(u8, action, "function")) {
         var it = sh.functions.keyIterator();
-        while (it.next()) |k| if (std.mem.startsWith(u8, k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
+        while (it.next()) |k| if (pattern.startsWithFold(k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
     } else if (std.mem.eql(u8, action, "keyword")) {
-        for (keywords) |kw| if (std.mem.startsWith(u8, kw, word)) try out.append(allocator, try allocator.dupe(u8, kw));
+        for (keywords) |kw| if (pattern.startsWithFold(kw, word)) try out.append(allocator, try allocator.dupe(u8, kw));
     } else if (std.mem.eql(u8, action, "command")) {
         var ait = sh.aliases.keyIterator();
-        while (ait.next()) |k| if (std.mem.startsWith(u8, k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
+        while (ait.next()) |k| if (pattern.startsWithFold(k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
         var bit = sh.builtins.keyIterator();
-        while (bit.next()) |k| if (std.mem.startsWith(u8, k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
+        while (bit.next()) |k| if (pattern.startsWithFold(k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
         var fit = sh.functions.keyIterator();
-        while (fit.next()) |k| if (std.mem.startsWith(u8, k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
-        for (keywords) |kw| if (std.mem.startsWith(u8, kw, word)) try out.append(allocator, try allocator.dupe(u8, kw));
+        while (fit.next()) |k| if (pattern.startsWithFold(k.*, word)) try out.append(allocator, try allocator.dupe(u8, k.*));
+        for (keywords) |kw| if (pattern.startsWithFold(kw, word)) try out.append(allocator, try allocator.dupe(u8, kw));
         const cmds = try pathCommands(sh, allocator, word);
         defer allocator.free(cmds);
         try out.appendSlice(allocator, cmds);
     } else if (std.mem.eql(u8, action, "variable")) {
         const sorted = try sh.varsSorted(allocator);
         defer allocator.free(sorted);
-        for (sorted) |vp| if (std.mem.startsWith(u8, vp.name, word)) try out.append(allocator, try allocator.dupe(u8, vp.name));
+        for (sorted) |vp| if (pattern.startsWithFold(vp.name, word)) try out.append(allocator, try allocator.dupe(u8, vp.name));
     } else if (std.mem.eql(u8, action, "export")) {
         const sorted = try sh.varsSorted(allocator);
         defer allocator.free(sorted);
-        for (sorted) |vp| if (vp.@"var".exported and std.mem.startsWith(u8, vp.name, word)) try out.append(allocator, try allocator.dupe(u8, vp.name));
+        for (sorted) |vp| if (vp.@"var".exported and pattern.startsWithFold(vp.name, word)) try out.append(allocator, try allocator.dupe(u8, vp.name));
     } else if (std.mem.eql(u8, action, "user")) {
         const all = try readColonField(allocator, "/etc/passwd", 0);
         defer {
             for (all) |s| allocator.free(s);
             allocator.free(all);
         }
-        for (all) |u| if (std.mem.startsWith(u8, u, word)) try out.append(allocator, try allocator.dupe(u8, u));
+        for (all) |u| if (pattern.startsWithFold(u, word)) try out.append(allocator, try allocator.dupe(u8, u));
     } else if (std.mem.eql(u8, action, "group")) {
         const all = try readColonField(allocator, "/etc/group", 0);
         defer {
             for (all) |s| allocator.free(s);
             allocator.free(all);
         }
-        for (all) |g| if (std.mem.startsWith(u8, g, word)) try out.append(allocator, try allocator.dupe(u8, g));
+        for (all) |g| if (pattern.startsWithFold(g, word)) try out.append(allocator, try allocator.dupe(u8, g));
     } else if (std.mem.eql(u8, action, "signal")) {
         const sigs = try sys.allSignals(allocator);
         defer {
@@ -232,14 +232,14 @@ pub fn actionWords(sh: *const Shell, allocator: std.mem.Allocator, action: []con
         }
         for (sigs) |s| {
             const full = try std.fmt.allocPrint(allocator, "SIG{s}", .{s.name});
-            if (std.mem.startsWith(u8, full, word)) {
+            if (pattern.startsWithFold(full, word)) {
                 try out.append(allocator, full);
             } else {
                 allocator.free(full);
             }
         }
     } else if (std.mem.eql(u8, action, "setopt")) {
-        for (shell_mod.option_names) |spec| if (std.mem.startsWith(u8, spec.name, word)) try out.append(allocator, try allocator.dupe(u8, spec.name));
+        for (shell_mod.option_names) |spec| if (pattern.startsWithFold(spec.name, word)) try out.append(allocator, try allocator.dupe(u8, spec.name));
     }
     return try out.toOwnedSlice(allocator);
 }
@@ -454,7 +454,7 @@ pub fn generate(sh: *Shell, allocator: std.mem.Allocator, spec: *CompSpec, word:
         const ws = try expandWordlist(sh, allocator, list);
         defer allocator.free(ws);
         for (ws) |w| {
-            if (std.mem.startsWith(u8, w, word)) {
+            if (pattern.startsWithFold(w, word)) {
                 try out.append(allocator, w);
             } else {
                 allocator.free(w);
