@@ -327,6 +327,14 @@ prompt right k8s duration
 and the segment fills in when the result is ready. Without it the prompt
 waits for the function.
 
+The function is called with `key=value` arguments: `status=N` and
+`duration_ms=N` for the last command, then the segment's own options
+(`prompt right k8s:ns=prod` passes `ns=prod`). If the function exits
+non-zero the segment is hidden, whatever it printed. Its output may
+contain ANSI colours of its own. `--ttl 5s` asks flesh not to rerun an
+async segment more often than that, and `--timeout 2s` kills a run that
+takes longer (the default timeout is 3s, `0` disables it).
+
 `prompt` alone prints the current setup as commands, `prompt reset` goes
 back to PS1.
 

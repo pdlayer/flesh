@@ -20,6 +20,7 @@ const bash = @import("bash.zig");
 const expand = @import("expand.zig");
 const exec = @import("exec.zig");
 const builtins = @import("builtins/registry.zig");
+const vars_builtin = @import("builtins/vars.zig");
 const style = @import("style.zig");
 const dump = @import("dump.zig");
 const startup = @import("startup.zig");
@@ -482,6 +483,23 @@ fn runLine(sh: *Shell, line: []const u8, warned: *bool) bool {
     return true;
 }
 
+fn markSeen(a: std.mem.Allocator, seen: *std.StringHashMapUnmanaged(void), key: []const u8) bool {
+    if (seen.contains(key)) return false;
+    const k = a.dupe(u8, key) catch return false;
+    seen.put(a, k, {}) catch {
+        a.free(k);
+        return false;
+    };
+    return true;
+}
+
+fn appendSegmentArg(a: std.mem.Allocator, out: *std.ArrayList(u8), arg: []const u8) !void {
+    const q = try vars_builtin.shellQuote(a, arg);
+    defer a.free(q);
+    try out.append(a, ' ');
+    try out.appendSlice(a, q);
+}
+
 fn setCache(a: std.mem.Allocator, cache: *std.StringHashMapUnmanaged([]u8), key: []const u8, value: []u8) void {
     if (cache.getPtr(key)) |slot| {
         a.free(slot.*);
@@ -504,6 +522,8 @@ const Repl = struct {
     help_cache: complete_mod.HelpCache = .{},
     path_cache: std.StringHashMapUnmanaged(bool) = .empty,
     seg_cache: std.StringHashMapUnmanaged([]u8) = .empty,
+    seg_inflight: std.StringHashMapUnmanaged(i32) = .empty,
+    seg_spawned: std.StringHashMapUnmanaged(i64) = .empty,
     pending: std.ArrayList(u8) = .empty,
     wake_r: i32 = -1,
     ctx: prompt_mod.Ctx = .{},
@@ -530,6 +550,12 @@ const Repl = struct {
             a.free(kv.value_ptr.*);
         }
         self.seg_cache.deinit(a);
+        var iit = self.seg_inflight.keyIterator();
+        while (iit.next()) |k| a.free(k.*);
+        self.seg_inflight.deinit(a);
+        var sit = self.seg_spawned.keyIterator();
+        while (sit.next()) |k| a.free(k.*);
+        self.seg_spawned.deinit(a);
         var pit = self.path_cache.keyIterator();
         while (pit.next()) |k| a.free(k.*);
         self.path_cache.deinit(a);
@@ -560,22 +586,93 @@ const Repl = struct {
     /// Starts the background parts of the segment prompt (custom `--async`
     /// segments, git dirty state) and computes the synchronous custom ones.
     fn prepareSegments(self: *Repl, wake: i32) void {
-        for (self.sh.prompt.left.items) |*seg| self.prepareSegment(seg, wake);
-        for (self.sh.prompt.right.items) |*seg| self.prepareSegment(seg, wake);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var it = seen.keyIterator();
+            while (it.next()) |k| self.sh.allocator.free(k.*);
+            seen.deinit(self.sh.allocator);
+        }
+        for (self.sh.prompt.left.items) |*seg| self.prepareSegment(seg, wake, &seen);
+        for (self.sh.prompt.right.items) |*seg| self.prepareSegment(seg, wake, &seen);
     }
 
-    fn prepareSegment(self: *Repl, seg: *const shell.Segment, wake: i32) void {
+    fn spawnAsync(self: *Repl, key: []const u8, src: []const u8, wake: i32, timeout_ms: u64, ttl_ms: u64) void {
+        const a = self.sh.allocator;
+        if (self.seg_inflight.get(key)) |pid| {
+            if (sys.pidAlive(pid)) return;
+            if (self.seg_inflight.fetchRemove(key)) |kv| a.free(kv.key);
+        }
+        if (ttl_ms > 0) {
+            if (self.seg_spawned.get(key)) |t| {
+                const ttl_i: i64 = @intCast(@min(ttl_ms, @as(u64, @intCast(std.math.maxInt(i64)))));
+                if (monoMs() - t < ttl_i) return;
+            }
+        }
+        const pid = expand.spawnCapture(self.sh, src, key, wake, timeout_ms) orelse return;
+        if (self.seg_inflight.getPtr(key)) |slot| {
+            slot.* = pid;
+        } else {
+            const k = a.dupe(u8, key) catch return;
+            self.seg_inflight.put(a, k, pid) catch {
+                a.free(k);
+                return;
+            };
+        }
+        const now = monoMs();
+        if (self.seg_spawned.getPtr(key)) |slot| {
+            slot.* = now;
+        } else {
+            const k = a.dupe(u8, key) catch return;
+            self.seg_spawned.put(a, k, now) catch a.free(k);
+        }
+    }
+
+    fn segmentSource(self: *Repl, seg: *const shell.Segment, cust: *const shell.CustomSegment) ![]u8 {
         const sh = self.sh;
+        const a = sh.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.appendSlice(a, cust.function);
+        const status_arg = try std.fmt.allocPrint(a, "status={d}", .{sh.status});
+        defer a.free(status_arg);
+        try appendSegmentArg(a, &out, status_arg);
+        const duration_arg = try std.fmt.allocPrint(a, "duration_ms={d}", .{self.ctx.duration_ms});
+        defer a.free(duration_arg);
+        try appendSegmentArg(a, &out, duration_arg);
+        for (seg.options.items) |o| {
+            if (std.mem.eql(u8, o.key, "color")) continue;
+            const arg = try std.fmt.allocPrint(a, "{s}={s}", .{ o.key, o.val });
+            defer a.free(arg);
+            try appendSegmentArg(a, &out, arg);
+        }
+        return try out.toOwnedSlice(a);
+    }
+
+    fn prepareSegment(self: *Repl, seg: *const shell.Segment, wake: i32, seen: *std.StringHashMapUnmanaged(void)) void {
+        const sh = self.sh;
+        const a = sh.allocator;
         if (std.mem.eql(u8, seg.name, "git") and seg.option("dirty") != null) {
-            _ = expand.spawnCapture(sh, prompt_mod.git_dirty_cmd, "git:dirty", wake);
+            if (!markSeen(a, seen, "git:dirty")) return;
+            self.spawnAsync("git:dirty", prompt_mod.git_dirty_cmd, wake, 3000, 0);
             return;
         }
         const cust = sh.prompt.custom.get(seg.name) orelse return;
+        const key = prompt_mod.segmentKey(a, seg) catch return;
+        defer a.free(key);
+        if (!markSeen(a, seen, key)) return;
+        const src = self.segmentSource(seg, &cust) catch return;
+        defer a.free(src);
         if (cust.is_async) {
-            _ = expand.spawnCapture(sh, cust.function, seg.name, wake);
+            self.spawnAsync(key, src, wake, cust.timeout_ms, cust.ttl_ms);
         } else {
-            const out = expand.capture(sh, sh.allocator, cust.function) catch return;
-            setCache(sh.allocator, &self.seg_cache, seg.name, out);
+            const res = expand.captureStatus(sh, a, src) catch return;
+            if (res.status != 0) {
+                a.free(res.text);
+                const empty = a.dupe(u8, "") catch return;
+                setCache(a, &self.seg_cache, key, empty);
+            } else {
+                setCache(a, &self.seg_cache, key, res.text);
+            }
         }
     }
 
@@ -593,6 +690,7 @@ const Repl = struct {
             const msg = self.pending.items[0..end];
             if (std.mem.indexOfScalar(u8, msg, 0x1f)) |sep| {
                 const key = msg[0..sep];
+                if (self.seg_inflight.fetchRemove(key)) |kv| a.free(kv.key);
                 const value = std.mem.trimEnd(u8, msg[sep + 1 ..], "\n");
                 if (a.dupe(u8, value) catch null) |v| {
                     const same = if (self.seg_cache.get(key)) |old| std.mem.eql(u8, old, v) else false;

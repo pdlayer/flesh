@@ -4,6 +4,7 @@ const std = @import("std");
 const style = @import("../style.zig");
 const shell_mod = @import("../shell.zig");
 const vars_cmd = @import("vars.zig");
+const prompt_mod = @import("../prompt.zig");
 const reg = @import("registry.zig");
 const Shell = shell_mod.Shell;
 
@@ -11,7 +12,7 @@ pub const builtin_segments = [_][]const u8{
     "cwd", "user", "host", "char", "status", "duration", "jobs", "time", "git", "venv",
 };
 
-const help_msg = "usage: prompt left|right SEGMENT... | prompt transient on|off|TEXT | prompt segment NAME FUNCTION [--async] [--color STYLE] | prompt reset";
+const help_msg = "usage: prompt left|right SEGMENT... | prompt transient on|off|TEXT | prompt segment NAME FUNCTION [--async] [--color STYLE] [--ttl DURATION] [--timeout DURATION] | prompt reset";
 
 fn isBuiltinSegment(name: []const u8) bool {
     for (builtin_segments) |s| if (std.mem.eql(u8, s, name)) return true;
@@ -43,6 +44,11 @@ fn parseSegment(allocator: std.mem.Allocator, spec: []const u8) !shell_mod.Segme
         });
     }
     return seg;
+}
+
+fn fmtDur(allocator: std.mem.Allocator, ms: u64) ![]u8 {
+    if (ms % 1000 == 0) return std.fmt.allocPrint(allocator, "{d}s", .{ms / 1000});
+    return std.fmt.allocPrint(allocator, "{d}ms", .{ms});
 }
 
 fn formatSegment(allocator: std.mem.Allocator, s: *const shell_mod.Segment) ![]u8 {
@@ -81,6 +87,20 @@ pub fn prompt(sh: *Shell, args: []const []const u8) i32 {
             defer sh.allocator.free(line);
             out.appendSlice(sh.allocator, line) catch {};
             if (c.is_async) out.appendSlice(sh.allocator, " --async") catch {};
+            if (c.ttl_ms > 0) {
+                const t = fmtDur(sh.allocator, c.ttl_ms) catch continue;
+                defer sh.allocator.free(t);
+                const col = std.fmt.allocPrint(sh.allocator, " --ttl {s}", .{t}) catch continue;
+                defer sh.allocator.free(col);
+                out.appendSlice(sh.allocator, col) catch {};
+            }
+            if (c.timeout_ms != 3000) {
+                const t = fmtDur(sh.allocator, c.timeout_ms) catch continue;
+                defer sh.allocator.free(t);
+                const col = std.fmt.allocPrint(sh.allocator, " --timeout {s}", .{t}) catch continue;
+                defer sh.allocator.free(col);
+                out.appendSlice(sh.allocator, col) catch {};
+            }
             if (c.style.len > 0) {
                 const q = vars_cmd.shellQuote(sh.allocator, c.style) catch continue;
                 defer sh.allocator.free(q);
@@ -158,6 +178,8 @@ pub fn prompt(sh: *Shell, args: []const []const u8) i32 {
         }
         var is_async = false;
         var st_str: []const u8 = "";
+        var ttl_ms: u64 = 0;
+        var timeout_ms: u64 = 3000;
         var i: usize = 4;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--async")) {
@@ -171,6 +193,20 @@ pub fn prompt(sh: *Shell, args: []const []const u8) i32 {
                 };
                 sh.allocator.free(sgr);
                 st_str = args[i];
+            } else if (std.mem.eql(u8, args[i], "--ttl")) {
+                i += 1;
+                if (i >= args.len) return reg.usage(sh, "prompt", "--ttl: duration expected");
+                ttl_ms = prompt_mod.parseSecs(args[i]) orelse {
+                    sh.errPrint("prompt: {s}: invalid duration", .{args[i]});
+                    return 2;
+                };
+            } else if (std.mem.eql(u8, args[i], "--timeout")) {
+                i += 1;
+                if (i >= args.len) return reg.usage(sh, "prompt", "--timeout: duration expected");
+                timeout_ms = prompt_mod.parseSecs(args[i]) orelse {
+                    sh.errPrint("prompt: {s}: invalid duration", .{args[i]});
+                    return 2;
+                };
             } else {
                 sh.errPrint("prompt: {s}: unknown option", .{args[i]});
                 return 2;
@@ -180,6 +216,8 @@ pub fn prompt(sh: *Shell, args: []const []const u8) i32 {
             .function = sh.allocator.dupe(u8, func) catch return 1,
             .is_async = is_async,
             .style = sh.allocator.dupe(u8, st_str) catch return 1,
+            .ttl_ms = ttl_ms,
+            .timeout_ms = timeout_ms,
         };
         const gop = sh.prompt.custom.getOrPut(sh.allocator, name) catch return 1;
         if (gop.found_existing) {

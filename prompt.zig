@@ -189,6 +189,52 @@ fn clean(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     return out;
 }
 
+fn cleanCustom(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b == 0x1b) {
+            if (i + 1 < s.len and s[i + 1] == '[') {
+                var j = i + 2;
+                while (j < s.len and s[j] >= 0x30 and s[j] <= 0x3f) : (j += 1) {}
+                while (j < s.len and s[j] >= 0x20 and s[j] <= 0x2f) : (j += 1) {}
+                if (j < s.len and s[j] >= 0x40 and s[j] <= 0x7e) {
+                    try out.appendSlice(allocator, s[i .. j + 1]);
+                    i = j + 1;
+                    continue;
+                }
+                i = @max(j, i + 1);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == '\t' or b == '\n') {
+            try out.append(allocator, ' ');
+        } else if (b >= 0x20 and b != 0x7f) {
+            try out.append(allocator, b);
+        }
+        i += 1;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn segmentKey(allocator: std.mem.Allocator, seg: *const Segment) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, seg.name);
+    for (seg.options.items) |o| {
+        if (std.mem.eql(u8, o.key, "color")) continue;
+        try out.append(allocator, 0x01);
+        try out.appendSlice(allocator, o.key);
+        try out.append(allocator, '=');
+        try out.appendSlice(allocator, o.val);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 fn durationText(allocator: std.mem.Allocator, ms: u64) ![]u8 {
     const s = ms / 1000;
     if (s >= 3600) {
@@ -200,7 +246,7 @@ fn durationText(allocator: std.mem.Allocator, ms: u64) ![]u8 {
     }
 }
 
-fn parseSecs(v_in: []const u8) u64 {
+pub fn parseSecs(v_in: []const u8) ?u64 {
     const v = std.mem.trim(u8, v_in, " \t");
     var num_s = v;
     var mult: f64 = 1000.0;
@@ -214,7 +260,7 @@ fn parseSecs(v_in: []const u8) u64 {
         num_s = v[0 .. v.len - 1];
         mult = 1000.0;
     }
-    const f = std.fmt.parseFloat(f64, num_s) catch return 2000;
+    const f = std.fmt.parseFloat(f64, num_s) catch return null;
     if (f < 0) return 0;
     return @intFromFloat(f * mult);
 }
@@ -336,7 +382,7 @@ fn segmentText(
         return std.fmt.allocPrint(a, "{d}", .{sh.status});
     }
     if (std.mem.eql(u8, seg.name, "duration")) {
-        const min = if (seg.option("min")) |m| parseSecs(m) else 2000;
+        const min = if (seg.option("min")) |m| (parseSecs(m) orelse 2000) else 2000;
         if (ctx.duration_ms >= min and ctx.duration_ms > 0) {
             return durationText(a, ctx.duration_ms);
         }
@@ -371,7 +417,9 @@ fn segmentText(
         if (sh.getVarSlice("CONDA_DEFAULT_ENV")) |ce| return a.dupe(u8, ce);
         return a.dupe(u8, "");
     }
-    return a.dupe(u8, cache.get(seg.name) orelse "");
+    const key = try segmentKey(a, seg);
+    defer a.free(key);
+    return a.dupe(u8, cache.get(key) orelse "");
 }
 
 /// Renders one side of a segment prompt. Empty segments disappear along with their separator.
@@ -390,9 +438,11 @@ pub fn renderSegments(
     for (segs) |*seg| {
         const raw = try segmentText(sh, seg, cache, ctx);
         defer a.free(raw);
-        const text = try clean(a, raw);
+        const is_custom = sh.prompt.custom.contains(seg.name);
+        const text = if (is_custom) try cleanCustom(a, raw) else try clean(a, raw);
         defer a.free(text);
         if (text.len == 0) continue;
+        const has_esc = std.mem.indexOfScalar(u8, text, 0x1b) != null;
 
         var style_spec: []const u8 = defaultStyle(seg.name);
         if (seg.option("color")) |col| {
@@ -410,6 +460,9 @@ pub fn renderSegments(
         if (count > 0) try out.append(a, ' ');
         if (sgr.len == 0) {
             try out.appendSlice(a, text);
+            if (has_esc and !std.mem.endsWith(u8, text, "\x1b[0m")) {
+                try out.appendSlice(a, "\x1b[0m");
+            }
         } else {
             try out.appendSlice(a, sgr);
             try out.appendSlice(a, text);
@@ -422,4 +475,30 @@ pub fn renderSegments(
         try out.append(a, ' ');
     }
     return try out.toOwnedSlice(a);
+}
+
+test "cleanCustom keeps CSI, drops other controls" {
+    const a = std.testing.allocator;
+    const c1 = try cleanCustom(a, "\x1b[32mOK\x1b[0m");
+    defer a.free(c1);
+    try std.testing.expectEqualStrings("\x1b[32mOK\x1b[0m", c1);
+
+    const c2 = try cleanCustom(a, "a\x07b\x1bc\td\ne");
+    defer a.free(c2);
+    try std.testing.expectEqualStrings("abc d e", c2);
+
+    const c3 = try cleanCustom(a, "x\x1b[32");
+    defer a.free(c3);
+    try std.testing.expectEqualStrings("x", c3);
+}
+
+test "segmentKey includes options except color" {
+    const a = std.testing.allocator;
+    var seg: Segment = .{ .name = try a.dupe(u8, "k8s") };
+    defer seg.deinit(a);
+    try seg.options.append(a, .{ .key = try a.dupe(u8, "foo"), .val = try a.dupe(u8, "bar") });
+    try seg.options.append(a, .{ .key = try a.dupe(u8, "color"), .val = try a.dupe(u8, "red") });
+    const key = try segmentKey(a, &seg);
+    defer a.free(key);
+    try std.testing.expectEqualStrings("k8s\x01foo=bar", key);
 }

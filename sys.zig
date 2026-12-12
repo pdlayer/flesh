@@ -572,6 +572,11 @@ pub fn killPid(pid: i32, sig: i32) !void {
     if (std.c.kill(pid, @fromBackingInt(@intCast(sig))) < 0) return error.KillFailed;
 }
 
+pub fn pidAlive(pid: i32) bool {
+    if (std.c.kill(pid, @fromBackingInt(0)) == 0) return true;
+    return errnoCode() != @backingInt(posix.E.SRCH);
+}
+
 pub fn setPgid(pid: i32, pgid: i32) void {
     _ = setpgid(pid, pgid);
 }

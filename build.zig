@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", "2.2.1");
+    build_options.addOption([]const u8, "version", "2.3.0");
 
     const root_module = createModule(b, target, optimize, build_options);
     const exe = b.addExecutable(.{
@@ -65,7 +65,12 @@ pub fn build(b: *std.Build) void {
     const smoke = b.addSystemCommand(&.{"python3"});
     smoke.addFileArg(b.path("tests/pty_smoke.py"));
     smoke.addArtifactArg(exe);
-    b.step("smoke-test", "Run the interactive PTY smoke test").dependOn(&smoke.step);
+    const smoke_step = b.step("smoke-test", "Run the interactive PTY smoke tests");
+    smoke_step.dependOn(&smoke.step);
+    const prompt_smoke = b.addSystemCommand(&.{"python3"});
+    prompt_smoke.addFileArg(b.path("tests/pty_prompt.py"));
+    prompt_smoke.addArtifactArg(exe);
+    smoke_step.dependOn(&prompt_smoke.step);
 }
 
 fn createModule(

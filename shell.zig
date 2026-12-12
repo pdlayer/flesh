@@ -572,6 +572,8 @@ pub const CustomSegment = struct {
     function: []u8,
     is_async: bool = false,
     style: []u8,
+    ttl_ms: u64 = 0,
+    timeout_ms: u64 = 3000,
 
     pub fn deinit(self: *CustomSegment, allocator: std.mem.Allocator) void {
         allocator.free(self.function);

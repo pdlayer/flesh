@@ -13,6 +13,8 @@ const shell_mod = @import("shell.zig");
 const exec = @import("exec.zig");
 const Shell = shell_mod.Shell;
 
+extern "c" fn alarm(seconds: c_uint) c_uint;
+
 pub const ExpandError = error{
     ExpandFailed,
     OutOfMemory,
@@ -813,18 +815,28 @@ pub fn commandSubst(sh: *Shell, allocator: std.mem.Allocator, prog: ast.Program)
     return trimmed;
 }
 
-pub fn capture(sh: *Shell, allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+pub const CaptureResult = struct { text: []u8, status: i32 };
+
+pub fn captureStatus(sh: *Shell, allocator: std.mem.Allocator, src: []const u8) !CaptureResult {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var p = parser.Parser.init(allocator, arena.allocator(), src) catch return try allocator.dupe(u8, "");
+    var p = parser.Parser.init(allocator, arena.allocator(), src) catch
+        return .{ .text = try allocator.dupe(u8, ""), .status = 1 };
     defer p.deinit();
     p.setFeatures(sh.opts.features());
-    const prog = p.parseAll() catch return try allocator.dupe(u8, "");
+    const prog = p.parseAll() catch
+        return .{ .text = try allocator.dupe(u8, ""), .status = 1 };
     const saved_status = sh.status;
     const out = try commandSubst(sh, allocator, prog);
+    const st = sh.cmdsub_status orelse saved_status;
     sh.status = saved_status;
     sh.cmdsub_status = null;
-    return out;
+    return .{ .text = out, .status = st };
+}
+
+pub fn capture(sh: *Shell, allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    const r = try captureStatus(sh, allocator, src);
+    return r.text;
 }
 
 /// Expands prompt text after its backslash escapes are decoded: parameter
@@ -869,16 +881,19 @@ pub fn expandPrompt(sh: *Shell, raw: []const u8) ![]u8 {
     return out;
 }
 
-pub fn spawnCapture(sh: *Shell, src: []const u8, key: []const u8, fd: i32) bool {
-    const pid = sys.fork() catch return false;
+pub fn spawnCapture(sh: *Shell, src: []const u8, key: []const u8, fd: i32, timeout_ms: u64) ?i32 {
+    const pid = sys.fork() catch return null;
     if (pid == 0) {
         sh.enterChild();
+        if (timeout_ms > 0) _ = alarm(@intCast(@divCeil(timeout_ms, 1000)));
         if (sys.openPath(sh.allocator, "/dev/null", .{ .ACCMODE = .RDWR })) |null_fd| {
             sys.dup2(null_fd, 0) catch {};
             sys.dup2(null_fd, 2) catch {};
             sys.close(null_fd);
         } else |_| {}
-        const raw = capture(sh, sh.allocator, src) catch "";
+        const res = captureStatus(sh, sh.allocator, src) catch
+            CaptureResult{ .text = "", .status = 1 };
+        const raw: []const u8 = if (res.status == 0) res.text else "";
         var msg: std.ArrayList(u8) = .empty;
         msg.appendSlice(sh.allocator, key) catch {};
         msg.append(sh.allocator, 0x1f) catch {};
@@ -891,7 +906,7 @@ pub fn spawnCapture(sh: *Shell, src: []const u8, key: []const u8, fd: i32) bool 
         sys.writeAll(fd, msg.items) catch {};
         sys.exitNow(0);
     }
-    return true;
+    return pid;
 }
 
 // --- Field splitting & pattern helpers ---
