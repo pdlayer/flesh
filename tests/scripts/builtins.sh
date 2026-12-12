@@ -3,6 +3,7 @@ printf '%5d|%-5d|%05d|%x|%o|%c\n' 42 42 42 255 8 hello
 printf '%.2s|%b\n' abcdef 'x\ty'
 echo -n "no newline"; echo
 echo 'esc\tape'
+echo -e "not-an-option-in-posix"
 read a b <<EOF
 first second third
 EOF

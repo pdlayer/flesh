@@ -192,10 +192,9 @@ fn escape(allocator: std.mem.Allocator, s: []const u8, quote: ?u8) ![]u8 {
             }
         }
     } else {
-        for (s, 0..) |b, idx| {
+        for (s) |b| {
             const special = switch (b) {
                 ' ', '\t', '\n', '\'', '"', '\\', '$', '`', '&', '|', ';', '<', '>', '(', ')', '*', '?', '[', ']', '#', '!', '{', '}' => true,
-                '~' => idx == 0,
                 else => false,
             };
             if (special) try out.append(allocator, '\\');
@@ -727,6 +726,10 @@ test "escaping" {
     const e3 = try escape(a, "$x", '"');
     defer a.free(e3);
     try std.testing.expectEqualStrings("\\$x", e3);
+
+    const e4 = try escape(a, "~/.fleshrc", null);
+    defer a.free(e4);
+    try std.testing.expectEqualStrings("~/.fleshrc", e4);
 }
 
 test "reads help output" {

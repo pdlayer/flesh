@@ -22,6 +22,13 @@ case $EPOCHSECONDS in
 esac
 [[ $EPOCHREALTIME =~ ^[0-9]+\.[0-9]{6}$ ]] && echo "epochrealtime: ok"
 
+echo -e 'echo\ttab'
+echo -E 'echo\ttab'
+echo 'echo\ttab'
+echo -n 'no newline'; echo
+echo -ne 'combined\tflags'; echo
+echo -e 'backslash: \\ done'
+
 # printf %q and %(fmt)T
 printf '[%q] [%q] [%q]\n' 'a b' "it's" ''
 TZ=UTC0

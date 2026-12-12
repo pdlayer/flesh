@@ -77,10 +77,30 @@ fn unescapeInto(allocator: std.mem.Allocator, s: []const u8, out: *std.ArrayList
     return true;
 }
 
+fn isEchoOption(s: []const u8) bool {
+    if (s.len < 2 or s[0] != '-') return false;
+    for (s[1..]) |c| {
+        if (c != 'n' and c != 'e' and c != 'E') return false;
+    }
+    return true;
+}
+
 pub fn echo(sh: *Shell, args: []const []const u8) i32 {
     var rest = args[1..];
+    const bash_style = sh.opts.get("bash") == true;
     var newline = true;
-    if (rest.len > 0 and std.mem.eql(u8, rest[0], "-n")) {
+    var escapes = !bash_style;
+    if (bash_style) {
+        while (rest.len > 0 and isEchoOption(rest[0])) {
+            for (rest[0][1..]) |c| switch (c) {
+                'n' => newline = false,
+                'e' => escapes = true,
+                'E' => escapes = false,
+                else => {},
+            };
+            rest = rest[1..];
+        }
+    } else if (rest.len > 0 and std.mem.eql(u8, rest[0], "-n")) {
         newline = false;
         rest = rest[1..];
     }
@@ -88,6 +108,10 @@ pub fn echo(sh: *Shell, args: []const []const u8) i32 {
     defer out.deinit(sh.allocator);
     for (rest, 0..) |a, i| {
         if (i > 0) out.append(sh.allocator, ' ') catch return 1;
+        if (!escapes) {
+            out.appendSlice(sh.allocator, a) catch return 1;
+            continue;
+        }
         const go_on = unescapeInto(sh.allocator, a, &out, true) catch return 1;
         if (!go_on) {
             _ = sh.writeOut(out.items);
