@@ -33,6 +33,93 @@ pub const Ctx = struct {
 /// Source run in the background to tell whether the work tree has uncommitted changes.
 pub const git_dirty_cmd: []const u8 = "git diff --quiet --ignore-submodules HEAD -- 2>/dev/null || echo '*'";
 
+pub const git_status_cmd: []const u8 = "git status --porcelain=v1 --branch --ignore-submodules=dirty 2>/dev/null | awk '/^## /{if(index($0,\"ahead \")>0){t=substr($0,index($0,\"ahead \")+6);a=t+0} if(index($0,\"behind \")>0){t=substr($0,index($0,\"behind \")+7);b=t+0} next} /^[?][?]/{u++;next} {x=substr($0,1,1);y=substr($0,2,1); if((x==\"D\"&&y==\"D\")||(x==\"A\"&&y==\"U\")||(x==\"U\"&&y==\"A\")||(x==\"D\"&&y==\"U\")||(x==\"U\"&&y==\"D\")||(x==\"A\"&&y==\"A\")||(x==\"U\"&&y==\"U\"))c++; else{if(x!=\" \"&&x!=\"?\")s++; if(y==\"M\"||y==\"D\"||y==\"R\"||y==\"C\"||y==\"T\")m++}} END{printf \"staged=%d modified=%d untracked=%d conflicted=%d ahead=%d behind=%d\",s,m,u,c,a,b}'";
+
+pub const python_version_cmd: []const u8 = "python3 --version 2>/dev/null | awk '{print $2}'";
+pub const node_version_cmd: []const u8 = "node --version 2>/dev/null | sed 's/^v//'";
+pub const rust_version_cmd: []const u8 = "rustc --version 2>/dev/null | awk '{print $2}'";
+
+fn formatGitStatus(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var staged: u64 = 0;
+    var modified: u64 = 0;
+    var untracked: u64 = 0;
+    var conflicted: u64 = 0;
+    var ahead: u64 = 0;
+    var behind: u64 = 0;
+    var it = std.mem.splitScalar(u8, raw, ' ');
+    while (it.next()) |tok| {
+        const eq = std.mem.indexOfScalar(u8, tok, '=') orelse continue;
+        const v = std.fmt.parseInt(u64, tok[eq + 1 ..], 10) catch continue;
+        const k = tok[0..eq];
+        if (std.mem.eql(u8, k, "staged")) staged = v else if (std.mem.eql(u8, k, "modified")) modified = v else if (std.mem.eql(u8, k, "untracked")) untracked = v else if (std.mem.eql(u8, k, "conflicted")) conflicted = v else if (std.mem.eql(u8, k, "ahead")) ahead = v else if (std.mem.eql(u8, k, "behind")) behind = v;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const rows = [_]struct { sym: []const u8, n: u64 }{
+        .{ .sym = "!", .n = conflicted },
+        .{ .sym = "+", .n = staged },
+        .{ .sym = "~", .n = modified },
+        .{ .sym = "?", .n = untracked },
+        .{ .sym = "↑", .n = ahead },
+        .{ .sym = "↓", .n = behind },
+    };
+    for (rows) |r| {
+        if (r.n == 0) continue;
+        try out.append(allocator, ' ');
+        const part = try std.fmt.allocPrint(allocator, "{s}{d}", .{ r.sym, r.n });
+        defer allocator.free(part);
+        try out.appendSlice(allocator, part);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn markerPresent(sh: *const Shell, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "python")) {
+        if (sh.getVarSlice("VIRTUAL_ENV")) |v| {
+            if (v.len > 0) return true;
+        }
+        return hasMarkerFile(sh, "pyproject.toml") or hasMarkerFile(sh, "setup.py") or hasMarkerFile(sh, "Pipfile");
+    }
+    if (std.mem.eql(u8, name, "node")) return hasMarkerFile(sh, "package.json");
+    if (std.mem.eql(u8, name, "rust")) return hasMarkerFile(sh, "Cargo.toml");
+    return false;
+}
+
+fn hasMarkerFile(sh: *const Shell, marker: []const u8) bool {
+    const a = sh.allocator;
+    const pwd = sh.getVarSlice("PWD") orelse ".";
+    const p = std.fmt.allocPrint(a, "{s}/{s}", .{ pwd, marker }) catch return false;
+    defer a.free(p);
+    return sys.isFile(a, p);
+}
+
+fn cfgVersion(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        for ([_][]const u8{ "version_info", "version" }) |k| {
+            if (!std.mem.startsWith(u8, t, k)) continue;
+            var rest = std.mem.trimStart(u8, t[k.len..], " \t");
+            if (!std.mem.startsWith(u8, rest, "=")) continue;
+            rest = std.mem.trim(u8, rest[1..], " \t\r");
+            if (rest.len > 0) return rest;
+        }
+    }
+    return null;
+}
+
+pub fn venvPythonVersion(sh: *const Shell) ?[]u8 {
+    const a = sh.allocator;
+    const v = sh.getVarSlice("VIRTUAL_ENV") orelse return null;
+    if (v.len == 0) return null;
+    const p = std.fmt.allocPrint(a, "{s}/pyvenv.cfg", .{v}) catch return null;
+    defer a.free(p);
+    const text = readSmallFile(a, p) orelse return null;
+    defer a.free(text);
+    const ver = cfgVersion(text) orelse return null;
+    return a.dupe(u8, ver) catch null;
+}
+
 pub fn render(sh: *Shell, var_name: []const u8) ![]u8 {
     const raw = sh.getVarSlice(var_name) orelse "";
     return renderText(sh, raw);
@@ -178,6 +265,9 @@ fn defaultStyle(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "time")) return "brightblack";
     if (std.mem.eql(u8, name, "git")) return "magenta";
     if (std.mem.eql(u8, name, "venv")) return "cyan";
+    if (std.mem.eql(u8, name, "python")) return "yellow";
+    if (std.mem.eql(u8, name, "node")) return "green";
+    if (std.mem.eql(u8, name, "rust")) return "red";
     return "none";
 }
 
@@ -405,7 +495,12 @@ fn segmentText(
         if (gitBranch(a, pwd)) |branch| {
             defer a.free(branch);
             const dirty = if (seg.option("dirty") != null) (cache.get("git:dirty") orelse "") else "";
-            return std.fmt.allocPrint(a, "{s}{s}", .{ branch, dirty });
+            const suffix = if (seg.option("status") != null)
+                (formatGitStatus(a, cache.get("git:status") orelse "") catch try a.dupe(u8, ""))
+            else
+                try a.dupe(u8, "");
+            defer a.free(suffix);
+            return std.fmt.allocPrint(a, "{s}{s}{s}", .{ branch, dirty, suffix });
         }
         return a.dupe(u8, "");
     }
@@ -416,6 +511,22 @@ fn segmentText(
         }
         if (sh.getVarSlice("CONDA_DEFAULT_ENV")) |ce| return a.dupe(u8, ce);
         return a.dupe(u8, "");
+    }
+    if (std.mem.eql(u8, seg.name, "python")) {
+        if (!markerPresent(sh, "python")) return a.dupe(u8, "");
+        if (venvPythonVersion(sh)) |v| {
+            defer a.free(v);
+            return std.fmt.allocPrint(a, "python {s}", .{v});
+        }
+        const v = cache.get("python") orelse "";
+        if (v.len == 0) return a.dupe(u8, "");
+        return std.fmt.allocPrint(a, "python {s}", .{v});
+    }
+    if (std.mem.eql(u8, seg.name, "node") or std.mem.eql(u8, seg.name, "rust")) {
+        if (!markerPresent(sh, seg.name)) return a.dupe(u8, "");
+        const v = cache.get(seg.name) orelse "";
+        if (v.len == 0) return a.dupe(u8, "");
+        return std.fmt.allocPrint(a, "{s} {s}", .{ seg.name, v });
     }
     const key = try segmentKey(a, seg);
     defer a.free(key);
@@ -490,6 +601,27 @@ test "cleanCustom keeps CSI, drops other controls" {
     const c3 = try cleanCustom(a, "x\x1b[32");
     defer a.free(c3);
     try std.testing.expectEqualStrings("x", c3);
+}
+
+test "formatGitStatus" {
+    const a = std.testing.allocator;
+    const s1 = try formatGitStatus(a, "staged=1 modified=2 untracked=3 conflicted=0 ahead=0 behind=0");
+    defer a.free(s1);
+    try std.testing.expectEqualStrings(" +1 ~2 ?3", s1);
+
+    const s2 = try formatGitStatus(a, "staged=0 modified=0 untracked=0 conflicted=1 ahead=2 behind=1");
+    defer a.free(s2);
+    try std.testing.expectEqualStrings(" !1 ↑2 ↓1", s2);
+
+    const s3 = try formatGitStatus(a, "");
+    defer a.free(s3);
+    try std.testing.expectEqualStrings("", s3);
+}
+
+test "cfgVersion" {
+    try std.testing.expectEqualStrings("3.12.4", cfgVersion("home = /usr\nversion_info = 3.12.4\n") orelse "");
+    try std.testing.expectEqualStrings("3.11.0", cfgVersion("version = 3.11.0\r\n") orelse "");
+    try std.testing.expect(cfgVersion("home = /usr\n") == null);
 }
 
 test "segmentKey includes options except color" {

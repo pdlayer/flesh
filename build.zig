@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", "2.3.0");
+    build_options.addOption([]const u8, "version", "2.4.0");
 
     const root_module = createModule(b, target, optimize, build_options);
     const exe = b.addExecutable(.{
@@ -18,6 +18,8 @@ pub fn build(b: *std.Build) void {
         exe.link_z_lazy = false;
     }
     b.installArtifact(exe);
+    b.installFile("man/flesh.1", "share/man/man1/flesh.1");
+    b.installFile("man/flesh.5", "share/man/man5/flesh.5");
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

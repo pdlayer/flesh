@@ -26,6 +26,10 @@ zig build -Doptimize=ReleaseSafe
 install -Dm755 zig-out/bin/flesh ~/.local/bin/flesh
 ```
 
+`zig build install --prefix /usr/local` installs the binary and the
+`flesh(1)`/`flesh(5)` man pages together.
+```
+
 flesh does not depend on glibc: the release binaries are fully static
 musl builds. Build one for any supported Linux architecture from any
 Linux system:
@@ -302,8 +306,11 @@ prompt transient on
 | `duration` | how long the last command took, if longer than `duration:min=2s` |
 | `jobs` | number of background or stopped jobs |
 | `time` | current time; `time:seconds` adds seconds |
-| `git` | current branch, read directly from `.git`; `git:dirty` adds `*` for uncommitted changes, checked in the background |
+| `git` | current branch, read directly from `.git`; `git:dirty` adds `*` for uncommitted changes, checked in the background; `git:status` adds counts: `!` conflicted, `+` staged, `~` modified, `?` untracked, `↑`/`↓` ahead/behind |
 | `venv` | active Python virtualenv or conda environment |
+| `python` | Python version in a virtualenv (read from `pyvenv.cfg`) or in a `pyproject.toml`/`setup.py`/`Pipfile` directory |
+| `node` | Node.js version in a directory with `package.json` |
+| `rust` | Rust version in a directory with `Cargo.toml` |
 
 Empty segments disappear. Any segment takes `:color=STYLE` with the same
 styles as `color`, and options combine with commas:

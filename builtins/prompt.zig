@@ -9,7 +9,7 @@ const reg = @import("registry.zig");
 const Shell = shell_mod.Shell;
 
 pub const builtin_segments = [_][]const u8{
-    "cwd", "user", "host", "char", "status", "duration", "jobs", "time", "git", "venv",
+    "cwd", "user", "host", "char", "status", "duration", "jobs", "time", "git", "venv", "python", "node", "rust",
 };
 
 const help_msg = "usage: prompt left|right SEGMENT... | prompt transient on|off|TEXT | prompt segment NAME FUNCTION [--async] [--color STYLE] [--ttl DURATION] [--timeout DURATION] | prompt reset";

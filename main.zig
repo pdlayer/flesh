@@ -651,9 +651,31 @@ const Repl = struct {
     fn prepareSegment(self: *Repl, seg: *const shell.Segment, wake: i32, seen: *std.StringHashMapUnmanaged(void)) void {
         const sh = self.sh;
         const a = sh.allocator;
-        if (std.mem.eql(u8, seg.name, "git") and seg.option("dirty") != null) {
-            if (!markSeen(a, seen, "git:dirty")) return;
-            self.spawnAsync("git:dirty", prompt_mod.git_dirty_cmd, wake, 3000, 0);
+        if (std.mem.eql(u8, seg.name, "git")) {
+            if (seg.option("dirty") != null and markSeen(a, seen, "git:dirty")) {
+                self.spawnAsync("git:dirty", prompt_mod.git_dirty_cmd, wake, 3000, 0);
+            }
+            if (seg.option("status") != null and markSeen(a, seen, "git:status")) {
+                self.spawnAsync("git:status", prompt_mod.git_status_cmd, wake, 5000, 2000);
+            }
+            if (seg.option("dirty") != null or seg.option("status") != null) return;
+        }
+        if (std.mem.eql(u8, seg.name, "python") or std.mem.eql(u8, seg.name, "node") or std.mem.eql(u8, seg.name, "rust")) {
+            if (!prompt_mod.markerPresent(sh, seg.name)) return;
+            if (std.mem.eql(u8, seg.name, "python")) {
+                if (prompt_mod.venvPythonVersion(sh)) |v| {
+                    a.free(v);
+                    return;
+                }
+            }
+            if (!markSeen(a, seen, seg.name)) return;
+            const cmd: []const u8 = if (std.mem.eql(u8, seg.name, "python"))
+                prompt_mod.python_version_cmd
+            else if (std.mem.eql(u8, seg.name, "node"))
+                prompt_mod.node_version_cmd
+            else
+                prompt_mod.rust_version_cmd;
+            self.spawnAsync(seg.name, cmd, wake, 3000, 5000);
             return;
         }
         const cust = sh.prompt.custom.get(seg.name) orelse return;

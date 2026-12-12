@@ -1,0 +1,302 @@
+.TH FLESH 1 "2026-12-12" "flesh 2.4.0" "General Commands Manual"
+.SH NAME
+flesh \- POSIX shell with a comfortable interactive prompt
+.SH SYNOPSIS
+.B flesh
+[\fIoptions\fR] [\fIscript\fR [\fIargs\fR ...]]
+.br
+.B flesh
+[\fIoptions\fR] \fB\-c\fR \fIcommand\fR [\fIname\fR [\fIargs\fR ...]]
+.SH DESCRIPTION
+.B flesh
+is a strictly POSIX-conforming shell for scripts, meant as a drop-in
+.BR /bin/sh ,
+with an interactive mode built for daily use: a built-in line editor
+with history search, syntax highlighting and programmable completion
+(including the system bash-completion collection), a segmented prompt
+(see
+.BR flesh (5)),
+and optional bash extensions.
+.PP
+By default
+.B flesh
+speaks POSIX only, so scripts behave as with
+.BR dash (1).
+Bash extensions are opt-in, one by one or all at once with
+.B \-\-bash
+or
+.BR set\ \-o\ bash .
+When started under the name
+.BR sh ,
+.B flesh
+runs in strict POSIX mode automatically.
+.PP
+.B flesh
+never reads startup files for scripts or
+.B \-c
+commands. Interactive configuration lives in
+.IR ~/.fleshrc ,
+described in
+.BR flesh (5).
+.SH OPTIONS
+.TP
+.BI \-c " command"
+Read commands from
+.I command
+instead of a script file, then exit.
+The following arguments become
+.B $0
+and the positional parameters.
+.TP
+.B \-s
+Read commands from standard input.
+.TP
+.B \-i
+Force an interactive shell, even without a terminal.
+.TP
+.B \-l, \-\-login
+Run as a login shell: read
+.I /etc/profile
+and then
+.IR ~/.profile .
+.TP
+.BI \-o " name"
+Turn on shell option
+.IR name ,
+or turn it off with the
+.B +o
+form; see the
+.B set
+builtin.
+.TP
+.BI \-[aefnuvxC]
+The usual single-letter shell options, corresponding to
+.BR allexport ,
+.BR errexit ,
+.BR noglob ,
+.BR noexec ,
+.BR nounset ,
+.BR verbose ,
+.BR xtrace ,
+and
+.BR noclobber .
+.TP
+.B \-\-posix
+Strict POSIX mode (also automatic when started as
+.BR sh ).
+.TP
+.B \-\-bash
+Turn on all bash extensions (same as
+.BR set\ \-o\ bash ):
+arrays and associative arrays,
+.BR [[ ... ]],
+brace expansion, here-strings, process substitution, arithmetic
+commands and
+.BR for (( ... )),
+substring and pattern replacement in parameter expansion, and
+.BR &>
+redirections.
+.TP
+.B \-\-norc
+Do not read
+.IR ~/.fleshrc .
+.TP
+.BI \-\-rcfile " FILE"
+Read
+.I FILE
+instead of
+.IR ~/.fleshrc
+at startup.
+The
+.BI \-\-rcfile= FILE
+form is also accepted.
+.TP
+.BI \-\-dump-history " [file]"
+Print the history log record by record and exit.
+With no argument, the default history file is dumped.
+.TP
+.B \-\-version
+Print the version and exit.
+.TP
+.B \-\-help
+Print a short usage summary and exit.
+.PP
+Options end at the first non-option argument or at
+.BR \-\- .
+.SH STARTUP FILES
+.TP
+.BI /etc/profile ", " ~/.profile
+Read by login shells, in this order.
+.TP
+.BI $ENV
+Interactive shells read the file named by
+.BR ENV ,
+if set.
+.TP
+.B ~/.fleshrc
+Read by interactive shells except in strict POSIX mode, unless
+.B \-\-norc
+is given or
+.BI \-\-rcfile
+names another file. A template is created on first run if missing.
+With bash extensions on, the system bash-completion collection is also
+loaded unless disabled with
+.BR set\ +o\ bashcomp .
+.PP
+See
+.BR flesh (5)
+for the startup file and prompt configuration format.
+.SH BUILTINS
+.B flesh
+provides the POSIX special builtins
+.BR : ,
+.BR . ,
+.BR break ,
+.BR continue ,
+.BR eval ,
+.BR exec ,
+.BR exit ,
+.BR export ,
+.BR readonly ,
+.BR return ,
+.BR set ,
+.BR shift ,
+.BR times ,
+.BR trap ,
+and
+.BR unset ;
+errors in these are fatal to non-interactive scripts.
+Further builtins, grouped:
+.TP
+.B Control
+.BR command ,
+.BR false ,
+.BR true ,
+.BR wait\ \-n
+(and plain
+.BR wait ),
+.BR disown ,
+.BR suspend .
+.TP
+.B Variables
+.BR declare ,
+.BR local ,
+.BR typeset ,
+.BR unset\ \-f .
+.TP
+.B Files and directories
+.BR cd ,
+.BR pushd ,
+.BR popd ,
+.BR dirs ,
+.BR pwd ,
+.BR umask ,
+.BR test ,
+.BR [ .
+.TP
+.B Job control
+.BR bg ,
+.BR fg ,
+.BR jobs ,
+.BR kill .
+.TP
+.B Input and output
+.BR echo ,
+.BR printf ,
+.BR read ,
+.BR mapfile ,
+.BR readarray .
+.TP
+.B Prompt and completion
+.BR color ,
+.BR complete ,
+.BR compgen ,
+.BR compopt ,
+.BR fc ,
+.BR help ,
+.BR history ,
+.BR prompt .
+.TP
+.B Shell programming
+.BR alias ,
+.BR unalias ,
+.BR getopts ,
+.BR shopt ,
+.BR source ,
+.BR type .
+.PP
+.B help
+.I name
+prints a one-line summary for a builtin.
+.BR time " pipeline"
+and
+.BR time\ -p " pipeline"
+report elapsed, user and system time.
+.BR select " name in words; do ... done"
+offers a numbered menu, as in bash.
+.SH EDITING
+In interactive mode,
+.B flesh
+uses its own line editor. Essentials:
+.TP
+.BI Ctrl\-A / Ctrl\-E ", " Home / End
+Start and end of line.
+.TP
+.BI Ctrl\-B / Ctrl\-F ", " Left / Right
+One character left or right.
+.TP
+.BI Alt\-B / Alt\-F ", " Ctrl\-Left / Ctrl\-Right
+One word left or right.
+.TP
+.BI Ctrl\-W ", " Alt\-Backspace ", " Alt\-D
+Delete a word.
+.TP
+.BI Ctrl\-K / Ctrl\-U ", " Ctrl\-Y
+Delete to end or start of line; paste the last deletion.
+.TP
+.BI Up / Down ", " Ctrl\-P / Ctrl\-N
+Previous and next history command.
+.TP
+.B Ctrl\-R
+Incremental history search.
+.TP
+.B Tab
+Complete; opens a menu when several candidates match.
+.TP
+.BI Alt\-Enter
+New line without running the command.
+.TP
+.B Ctrl\-C
+Drop the current line. Only the foreground command is interrupted,
+never the shell or background jobs.
+.PP
+.B set \-o vi
+enables vi-style normal mode.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Generic failure.
+.TP
+.B 2
+Usage, syntax or expansion error. A non-interactive shell exits.
+.TP
+.B 127
+Command not found.
+.SH EXAMPLES
+.nf
+flesh
+flesh -l
+flesh --bash script.sh
+flesh -c 'echo $((6 * 7))'
+ln -s "$(command -v flesh)" ~/bin/sh   # strict POSIX mode
+.fi
+.SH AUTHORS
+pdlayer
+.SH SEE ALSO
+.BR flesh (5),
+.BR sh (1),
+.BR dash (1),
+.BR bash (1)

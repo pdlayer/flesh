@@ -27,6 +27,7 @@ jobs:
             zig build -Doptimize=ReleaseSmall -Dtarget=${arch}-linux-musl
             cp zig-out/bin/flesh "dist/flesh-linux-${arch}"
           done
+          cp man/flesh.1 man/flesh.5 dist/
           (cd dist && sha256sum flesh-linux-* > SHA256SUMS)
           ls -lh dist
 

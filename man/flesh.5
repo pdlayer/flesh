@@ -1,0 +1,259 @@
+.TH FLESH 5 "2026-12-12" "flesh 2.4.0" "File Formats Manual"
+.SH NAME
+flesh \- startup files, prompt configuration, and history file
+.SH SYNOPSIS
+.B ~/.fleshrc
+.br
+.I $ENV
+.br
+.B $XDG_DATA_HOME/flesh/history
+.br
+.B ~/.local/share/flesh/history
+.SH DESCRIPTION
+.B flesh
+startup files are ordinary shell scripts: conditions, loops, functions
+and variables all work in them. They are read in this order:
+login shells read
+.I /etc/profile
+and then
+.IR ~/.profile ;
+interactive shells read the file named by
+.BR $ENV ,
+if set, and then
+.IR ~/.fleshrc
+unless strict POSIX mode is on,
+.B \-\-norc
+was given, or
+.BI \-\-rcfile
+names another file. Scripts and
+.B \-c
+commands never read startup files.
+.PP
+This page documents the prompt configuration accepted by the
+.B prompt
+builtin and the
+.B PS1
+escapes, plus the history file location.
+.SH PROMPT BUILTIN
+.TP
+.BI prompt\ left " SEGMENT..."
+Set the left side of the segment prompt.
+.TP
+.BI prompt\ right " SEGMENT..."
+Set the right side of the segment prompt.
+.TP
+.BI prompt\ segment " NAME FUNCTION" [\fB\-\-async\fR] [\fB\-\-color\fR \fISTYLE\fR] [\fB\-\-ttl\fR \fIDURATION\fR] [\fB\-\-timeout\fR \fIDURATION\fR]
+Define a custom segment computed by shell function
+.IR FUNCTION ;
+see CUSTOM SEGMENTS below.
+.TP
+.BI prompt\ transient\ on|off|TEXT
+Shrink finished prompts to
+.BI \e$<space>
+(or
+.IR TEXT )
+once a command runs.
+.TP
+.B prompt\ reset
+Forget all segment configuration and go back to
+.BR PS1 .
+.PP
+.B prompt
+with no arguments prints the current setup as commands.
+A segment spec is
+.IR name [: option [= value] [, ...]],
+for example
+.BR cwd:depth=3
+or
+.BR git:dirty,status .
+The
+.B color=
+option sets the segment style (see the
+.B color
+builtin for style syntax); without it, a per-segment default style
+from the table below applies.
+Empty segments disappear together with their separator.
+.SH SEGMENTS
+.TP
+.B cwd
+Current directory, abbreviated with
+.B ~
+for home. Option
+.BI depth= N
+keeps only the last
+.I N
+path components, prefixed with
+.BR ... .
+Default style: blue, bold.
+.TP
+.B user, host
+User name and short host name. Default style: green.
+.TP
+.B char
+.B $
+(or
+.B #
+for root), red after a failed command.
+.TP
+.B status
+Exit status of the last command, shown only when non-zero.
+Signals show their name. Default style: red.
+.TP
+.B duration
+How long the last command took, shown only from
+.BI min= DURATION
+(default
+.BR 2s )
+upwards. Default style: yellow.
+.TP
+.B jobs
+Number of background or stopped jobs. Default style: cyan.
+.TP
+.B time
+Current time; option
+.B seconds
+adds seconds. Default style: brightblack.
+.TP
+.B git
+Branch, read directly from
+.B .git/HEAD
+without spawning git. Option
+.B dirty
+adds
+.B *
+when the work tree has uncommitted changes (checked in the
+background). Option
+.B status
+adds change counts, computed in the background:
+.B !
+conflicted,
+.B +
+staged,
+.B ~
+modified,
+.B ?
+untracked, and up/down arrows for ahead/behind counts.
+Default style: magenta.
+.TP
+.B venv
+Active Python virtualenv or conda environment name.
+Default style: cyan.
+.TP
+.B python
+Python version, shown inside a virtualenv (read from
+.IR pyvenv.cfg )
+or in a directory with
+.BR pyproject.toml ,
+.BR setup.py ,
+or a
+.BR Pipfile .
+Default style: yellow.
+.TP
+.B node
+Node.js version, shown in a directory with
+.BR package.json .
+Default style: green.
+.TP
+.B rust
+Rust version, shown in a directory with
+.BR Cargo.toml .
+Default style: red.
+.SH CUSTOM SEGMENTS
+A custom segment is a shell function whose output becomes the segment
+text. It may emit ANSI colour sequences of its own; valid CSI
+sequences pass through and other control characters are dropped.
+.TP
+.B Arguments
+The function is called with
+.BR status= N
+and
+.BI duration_ms= N
+for the last command, followed by the segment's own options as
+.BI key=value
+arguments (the
+.B color=
+option is not passed).
+.TP
+.B Visibility
+If the function exits non-zero, the segment is hidden whatever it
+printed. Empty output also hides it.
+.TP
+.BI \-\-async
+Run the function in the background; the prompt appears at once and
+the segment fills in when the result arrives. A run that is still in
+flight is never duplicated.
+.TP
+.BI \-\-ttl " DURATION"
+For async segments: do not rerun more often than this interval.
+Durations accept a plain number of seconds or a suffix
+.BR ms ,
+.BR s ,
+or
+.BR m .
+Default
+.B 0
+means rerun for every prompt.
+.TP
+.BI \-\-timeout " DURATION"
+Kill an async run that takes longer than this. Default
+.BR 3s ;
+.B 0
+disables the timeout. Synchronous segments run inline and are not
+timed out.
+.SH PS1 ESCAPES
+Without segment configuration,
+.B flesh
+expands
+.B PS1
+backslash escapes, then variables and command substitutions:
+.TP
+.BI \eu ", " \eh ", " \eH
+User name, short host name, full host name.
+.TP
+.BI \ew ", " \eW
+Current directory (with
+.BR ~ ),
+or only its last component.
+.TP
+.BI \e$
+.B $
+or
+.B #
+for root.
+.TP
+.BI \et ", " \eA
+Current time, with and without seconds.
+.TP
+.B \ej
+Number of jobs.
+.TP
+.BI \en ", " \ee ", " \ea ", " \e\\e
+New line, escape, bell, literal backslash.
+.TP
+.BI \e[ ... \e]
+Non-printing markers around escape sequences; accepted and removed.
+.PP
+In strict POSIX mode only variables in
+.B PS1
+are expanded.
+.SH HISTORY FILE
+Interactive history is appended to
+.BI $XDG_DATA_HOME/flesh/history
+or, without
+.BR XDG_DATA_HOME ,
+.BR ~/.local/share/flesh/history ,
+in a binary log format; use
+.BI flesh\ \-\-dump-history
+to read it record by record. Setting
+.B HISTFILE
+redirects history to that path as plain text, one command per line.
+.SH EXAMPLE
+.nf
+k8s() { kubectl config current-context 2>/dev/null; }
+prompt segment k8s k8s --async --color cyan
+prompt left cwd:depth=3 git:dirty,status char
+prompt right k8s status duration:min=5s jobs
+prompt transient on
+.fi
+.SH SEE ALSO
+.BR flesh (1)
